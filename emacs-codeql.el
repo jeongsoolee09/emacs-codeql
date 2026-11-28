@@ -3706,14 +3706,25 @@ user confirms."
     (unless (and (integerp column) (<= 0 column) (< column count))
       (user-error "No such column: %s (the result set has %d columns)" column count))))
 
+(defconst codeql--raw-results-all-columns "all columns"
+  "The choice of all columns of raw results, in their order.")
+
+(defconst codeql--raw-results-original-order "original order"
+  "The choice of the original order of raw results.")
+
 (defun codeql--raw-results-read-columns (state prompt)
   "Read a list of columns of the results of STATE with PROMPT.
 
-Return their 0-based indexes, in the order they were given."
+Return their 0-based indexes, in the order they were given, or nil for
+`codeql--raw-results-all-columns', the default."
   (let ((names (codeql--raw-results-state-column-names state)))
     (cl-remove-duplicates
-     (mapcar (lambda (name) (cl-position name names :test #'equal))
-             (completing-read-multiple prompt names nil t))
+     (delq nil (mapcar (lambda (name) (cl-position name names :test #'equal))
+                       ;; a default, as completion UIs like vertico choose a
+                       ;; candidate for empty input
+                       (completing-read-multiple
+                        prompt (cons codeql--raw-results-all-columns names) nil t nil nil
+                        codeql--raw-results-all-columns)))
      :from-end t)))
 
 (defun codeql--raw-results-parse-sort-key (entry names)
@@ -3734,13 +3745,22 @@ given, or nil if ENTRY names no column."
   "Read the sort keys of the results of STATE with PROMPT.
 
 Return a list of conses of their 0-based columns and their directions,
-nil when not given, in the order they were given."
+nil when not given, in the order they were given, or nil for
+`codeql--raw-results-original-order', the default."
   (let* ((names (codeql--raw-results-state-column-names state))
-         (candidates (append names (mapcar (lambda (name) (concat name " desc")) names)))
-         (keys (mapcar (lambda (entry)
-                         (or (codeql--raw-results-parse-sort-key entry names)
-                             (user-error "No such column: %s" entry)))
-                       (completing-read-multiple prompt candidates nil t))))
+         (candidates (append (list codeql--raw-results-original-order)
+                             names (mapcar (lambda (name) (concat name " desc")) names)))
+         (keys (delq nil
+                     (mapcar (lambda (entry)
+                               (cond ((codeql--raw-results-parse-sort-key entry names))
+                                     ((equal (string-trim entry) codeql--raw-results-original-order)
+                                      nil)
+                                     (t (user-error "No such column: %s" entry))))
+                             ;; not only the candidates: also a column followed by
+                             ;; "asc"; a default, as completion UIs like vertico
+                             ;; choose a candidate for empty input
+                             (completing-read-multiple prompt candidates nil nil nil nil
+                                                       codeql--raw-results-original-order)))))
     (cl-remove-duplicates keys :key #'car :from-end t)))
 
 (defun codeql-results-sort (keys &optional direction)
@@ -3771,7 +3791,7 @@ see `codeql-results-large-threshold'."
                                   '("asc" "desc") nil t nil nil "asc")
                                "asc"))))
                    (codeql--raw-results-read-sort-keys
-                    state "Sort by columns, in order, \"desc\" after a column to reverse it (empty for the original order): ")))))
+                    state "Sort by columns, in order, \"desc\" after a column to reverse it (default original order): ")))))
   (let ((state (codeql--raw-results-state))
         (keys (if (integerp keys) (list (cons keys (or direction "asc"))) keys)))
     (dolist (key keys)
@@ -3848,7 +3868,7 @@ memory and asks for confirmation first when it is large, see
 COLUMNS is a list of 0-based columns.  When it is nil, show all columns."
   (interactive
    (list (codeql--raw-results-read-columns
-          (codeql--raw-results-state) "Show columns, in order (empty for all): ")))
+          (codeql--raw-results-state) "Show columns, in order (default all columns): ")))
   (let* ((state (codeql--raw-results-state))
          (count (length (codeql--raw-results-state-column-names state))))
     (dolist (column columns)
