@@ -3716,6 +3716,33 @@ Return their 0-based indexes, in the order they were given."
              (completing-read-multiple prompt names nil t))
      :from-end t)))
 
+(defun codeql--raw-results-parse-sort-key (entry names)
+  "Return the sort key of the ENTRY of the sort prompt, for the column NAMES.
+
+ENTRY is a column name, optionally followed by \"asc\" or \"desc\".
+Return a cons of its 0-based column and its direction, nil when not
+given, or nil if ENTRY names no column."
+  (let ((entry (string-trim entry)))
+    (if-let* ((column (cl-position entry names :test #'equal)))
+        (cons column nil)
+      (when (string-match "\\`\\(.*?\\)[ \t]+\\(asc\\|desc\\)\\'" entry)
+        (when-let* ((column (cl-position (string-trim (match-string 1 entry)) names
+                                         :test #'equal)))
+          (cons column (match-string 2 entry)))))))
+
+(defun codeql--raw-results-read-sort-keys (state prompt)
+  "Read the sort keys of the results of STATE with PROMPT.
+
+Return a list of conses of their 0-based columns and their directions,
+nil when not given, in the order they were given."
+  (let* ((names (codeql--raw-results-state-column-names state))
+         (candidates (append names (mapcar (lambda (name) (concat name " desc")) names)))
+         (keys (mapcar (lambda (entry)
+                         (or (codeql--raw-results-parse-sort-key entry names)
+                             (user-error "No such column: %s" entry)))
+                       (completing-read-multiple prompt candidates nil t))))
+    (cl-remove-duplicates keys :key #'car :from-end t)))
+
 (defun codeql-results-sort (keys &optional direction)
   "Sort the current CodeQL results by the sort KEYS.
 
@@ -3725,24 +3752,26 @@ lexicographically: by the first key, rows that are equal in it by the
 second, and so on.  When KEYS is nil, restore the original order.  KEYS
 may also be a single COLUMN, sorted in DIRECTION.
 
-Interactively, read the columns to sort by, in order, which are sorted
-in ascending order; with a prefix argument, also read the direction of
-each.  The whole result set is sorted, not just the current page, which
-asks for confirmation first when it is large, see
-`codeql-results-large-threshold'."
+Interactively, read the columns to sort by, in order, like \"name,
+count desc\": a column followed by \"desc\" sorts in descending
+order, and the others in ascending order, or with a prefix argument in
+the direction read for each.  The whole result set is sorted, not just
+the current page, which asks for confirmation first when it is large,
+see `codeql-results-large-threshold'."
   (interactive
-   (let* ((state (codeql--raw-results-state))
-          (columns (codeql--raw-results-read-columns
-                    state "Sort by columns, in order (empty for the original order): ")))
-     (list (mapcar (lambda (column)
-                     (cons column
-                           (if current-prefix-arg
-                               (completing-read
-                                (format "Direction of %s: "
-                                        (codeql--raw-results-column-name state column))
-                                '("asc" "desc") nil t nil nil "asc")
-                             "asc")))
-                   columns))))
+   (let ((state (codeql--raw-results-state)))
+     (list (mapcar (lambda (key)
+                     (if (cdr key)
+                         key
+                       (cons (car key)
+                             (if current-prefix-arg
+                                 (completing-read
+                                  (format "Direction of %s: "
+                                          (codeql--raw-results-column-name state (car key)))
+                                  '("asc" "desc") nil t nil nil "asc")
+                               "asc"))))
+                   (codeql--raw-results-read-sort-keys
+                    state "Sort by columns, in order, \"desc\" after a column to reverse it (empty for the original order): ")))))
   (let ((state (codeql--raw-results-state))
         (keys (if (integerp keys) (list (cons keys (or direction "asc"))) keys)))
     (dolist (key keys)

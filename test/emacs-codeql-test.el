@@ -814,6 +814,35 @@ other CLI commands, as lists of their arguments."
     (should-error (codeql-results-sort '((7 . "asc"))) :type 'user-error)
     (should-error (codeql-results-sort '((0 . "up"))) :type 'user-error)))
 
+(ert-deftest codeql-test-raw-sort-prompt ()
+  "The sort prompt reads columns in order, each optionally followed by its direction."
+  (should (equal (codeql--raw-results-parse-sort-key "b" '("a" "b")) '(1)))
+  (should (equal (codeql--raw-results-parse-sort-key " b  desc " '("a" "b")) '(1 . "desc")))
+  (should (equal (codeql--raw-results-parse-sort-key "a asc" '("a" "b")) '(0 . "asc")))
+  ;; a column named like a direction after another
+  (should (equal (codeql--raw-results-parse-sort-key "a desc" '("a" "a desc")) '(1)))
+  (should-not (codeql--raw-results-parse-sort-key "c desc" '("a" "b")))
+  (codeql-test--with-table ()
+    (let ((names (codeql--raw-results-state-column-names codeql--raw-results-pagination))
+          (offered nil))
+      (cl-letf (((symbol-function 'completing-read-multiple)
+                 (lambda (_prompt candidates &rest _)
+                   (setq offered candidates)
+                   (list (concat (nth 2 names) " desc") (nth 1 names) (nth 2 names))))
+                ((symbol-function 'completing-read)
+                 (lambda (&rest _) (error "Asked for a direction"))))
+        (call-interactively #'codeql-results-sort))
+      (should (member (concat (nth 0 names) " desc") offered))
+      ;; ascending by default, the first of a column repeated
+      (should (equal (plist-get codeql--raw-results-pagination :sort) '((2 . "desc") (1 . "asc"))))
+      ;; with a prefix argument, the direction read for those without one
+      (cl-letf (((symbol-function 'completing-read-multiple)
+                 (lambda (&rest _) (list (nth 1 names) (concat (nth 2 names) " asc"))))
+                ((symbol-function 'completing-read) (lambda (&rest _) "desc")))
+        (let ((current-prefix-arg '(4)))
+          (call-interactively #'codeql-results-sort)))
+      (should (equal (plist-get codeql--raw-results-pagination :sort) '((1 . "desc") (2 . "asc")))))))
+
 (ert-deftest codeql-test-raw-filter ()
   "Filtering shows the rows that meet all conditions and pages through them."
   (codeql-test--with-table ()
