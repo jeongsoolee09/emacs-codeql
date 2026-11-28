@@ -14419,8 +14419,15 @@ And follow the relation of the block at point across the views."
           (setq codeql-xray--state nil))))))
 
 (defun codeql-xray-close (state)
-  "Close the x-ray STATE and its views."
-  (let ((views (codeql-xray-views state)))
+  "Close the x-ray STATE and its views.
+
+If no window showed its query, as another buffer took its window, the
+query is shown in the window left selected."
+  (let* ((views (codeql-xray-views state))
+         (src (codeql-xray-src state))
+         (shown (and views (seq-some (lambda (view)
+                                       (get-buffer-window (codeql-xray--view-buf view)))
+                                     views))))
     (codeql-xray--teardown state)
     (setf (codeql-xray-views state) nil)
     (dolist (view views)
@@ -14431,7 +14438,9 @@ And follow the relation of the block at point across the views."
               (delete-window win)))
           (with-current-buffer buf
             (setq codeql-xray--state nil))
-          (kill-buffer buf))))))
+          (kill-buffer buf))))
+    (when (and shown (buffer-live-p src) (not (get-buffer-window src)))
+      (switch-to-buffer src nil t))))
 
 (defun codeql-xray--add-view (state kind name)
   "Add a view of the dump of KIND to STATE, in a buffer named NAME."
