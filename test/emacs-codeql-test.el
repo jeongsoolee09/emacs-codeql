@@ -3626,7 +3626,21 @@ As strings of their rows, texts and faces."
               (codeql-xray-pin-baseline)
               (should-not codeql--performance-baseline)
               (with-current-buffer ra
-                (should (string-match-p ", was 900 ms" (codeql-xray--header-line))))))
+                (should (string-match-p ", was 900 ms" (codeql-xray--header-line))))
+              ;; telling why there's no step to go to
+              (let ((said nil))
+                (cl-letf (((symbol-function 'message)
+                           (lambda (format &rest args) (setq said (apply #'format-message format args)))))
+                  (codeql-test--xray-goto (codeql-test--xray-view state 0) 1)
+                  (codeql-xray-next-hot)
+                  (should (equal said "The steps and their counts are in the RA"))
+                  (setf (codeql-xray--view-hot (nth 1 (codeql-xray-views state))) nil)
+                  (codeql-test--xray-goto ra 1)
+                  (codeql-xray-next-hot)
+                  (should (string-match-p "\\`No step of the last run counted tuples.*runs it cold\\'" said))
+                  (setf (codeql-xray-costs state) nil)
+                  (codeql-xray-previous-hot)
+                  (should (string-match-p "\\`No counts of the steps: .* runs the query\\'" said))))))
         (setq codeql--performance-baseline nil)
         (with-current-buffer src
           (setq codeql--completed-query-history nil))

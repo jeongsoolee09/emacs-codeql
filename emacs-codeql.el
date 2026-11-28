@@ -14106,9 +14106,14 @@ In DIRECTION, by their number: fewer when it is positive, more else."
            (row (codeql-xray--current-row))
            (at (cl-position row hot :key #'car))
            (i (if at (+ at direction) (if (> direction 0) 0 (1- (length hot))))))
-      (cond ((null hot)
+      (cond ((and (null hot) (null (codeql-xray-costs state)))
              (message "%s" (substitute-command-keys
                             "No counts of the steps: \\<codeql-xray-mode-map>\\[codeql-xray-run-query] runs the query")))
+            ((and (null hot) (not (equal (codeql-xray--view-kind view) "RA")))
+             (message "The steps and their counts are in the RA"))
+            ((null hot)
+             (message "%s" (substitute-command-keys
+                            "No step of the last run counted tuples, as it read them from the cache: \\<codeql-xray-mode-map>\\[codeql-xray-run-query-cold] runs it cold")))
             ((not (< -1 i (length hot)))
              (message (if (> direction 0) "No step makes fewer tuples" "No step makes more tuples")))
             (t
