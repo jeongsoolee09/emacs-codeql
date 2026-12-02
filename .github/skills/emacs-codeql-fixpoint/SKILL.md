@@ -113,7 +113,7 @@ When a new feature lands or is ported, add coverage before looping:
 - **Never put `!` inside double quotes in bash** (e.g. `"!!!"`). History expansion silently drops the whole command, so a scan can "pass" without having run.
 - Kill processes by PID only. To stop the playground: `timeout 20 emacsclient -s ecql-cfg --eval '(kill-emacs)'`.
 - `e.sh FORM [timeout]` prints the form's value. Non-ASCII inside `--eval` forms is unreliable, so put such helpers in the `.el` files.
-- When results are huge, `emacsclient` prints them in chunks that show up as `Unknown message`. That is noise.
+- When results are huge, `emacsclient` prints them in chunks that show up as `Unknown message`. That is noise. A chunk can split a UTF-8 character, so `scan.sh` and `diff.sh` read the logs in the C locale (otherwise `sed` stops at the bad byte and `grep` may call the log binary).
 - The first x-ray compile takes about 16 s and the first cold run about 15 s. The waits in the scripts allow for this.
 - Raw results/x-ray behavior depends on the CLI and `codeql/javascript-all` versions (e.g. 2.27.4 emits `overlayLocal`/`suppressTypeErrors` lines in DIL). A diff right after a CLI or pack upgrade may be environmental.
 - `overlay.el` doesn't load `ql-tree-sitter.el`: its `tsc` module may be built for another architecture (an arm64 dylib in a straight build shared with an x86_64 Mac).
