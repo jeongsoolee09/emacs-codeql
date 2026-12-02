@@ -1,6 +1,7 @@
 #!/bin/sh
 # x-ray cost demo round in a fresh playground Emacs.
-cd /tmp/cfg-pg/demo
+cd /tmp/cfg-pg/demo || exit 1
+PATH=/tmp/cfg-pg/bin:$PATH
 E=./e.sh
 ready() { for i in $(seq 1 60); do sleep 2; [ "$($E '(xd-ready)' 10)" = t ] && return 0; done; echo "TIMEOUT"; }
 costs() { for i in $(seq 1 90); do sleep 2; [ "$($E '(xd-costs-ready)' 10)" = t ] && return 0; done; echo "TIMEOUT costs"; }

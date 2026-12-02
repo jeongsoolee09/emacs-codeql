@@ -11,13 +11,14 @@ keys shown on the caption's last line. The user is the audience; you are the pre
 
 Everything lives in this skill directory and is copied to a playground (`$TOUR`, default
 `/tmp/tour`, which macOS purges after a few days, so always run `setup.sh` first).
+The commands below use `$TOUR`: start with `export TOUR=${TOUR:-/tmp/tour}` in your shell.
 
 | File | Role |
 |------|------|
-| `setup.sh [REF]` | builds `$TOUR`: sources, CodeQL JS database, query pack, byte-compiled build of emacs-codeql (`FORK`, default the repository holding this skill; its working tree, or git `REF`), `overlay.el`. Load path of the dependencies: `EMACS_LP`, default from `~/.emacs.d/straight/build` or `~/.emacs.d/elpa` |
-| `start.sh` | (re)starts the tour Emacs fresh (server `ecql-tour`, state in `$TOUR/state`, pristine queries). The Emacs is `EMACS_APP` (an `Emacs.app` or a binary), default the first GUI Emacs found |
+| `setup.sh [REF]` | builds `$TOUR`: sources, CodeQL JS database, query pack, byte-compiled build of emacs-codeql (`FORK`, default the repository holding this skill; its working tree, or git `REF`), `overlay.el`. Load path of the dependencies: `EMACS_LP`, default from `~/.emacs.d/straight/build` or `~/.emacs.d/elpa`. The Emacs: `EMACS_APP` (an `Emacs.app` or a binary), default the first GUI Emacs found; recorded in `$TOUR/emacs-bin`, and `$TOUR/bin` gets an `emacs` running it (for the batch compile), plus `timeout`/`emacsclient` when the system lacks them |
+| `start.sh` | (re)starts the tour Emacs fresh (server `ecql-tour`, state in `$TOUR/state`, pristine queries), with the Emacs that `setup.sh` recorded |
 | `show.sh [ACT]` | plays the show from act ACT (1–5) to the end, logging `[time] act N` |
-| `lib.sh` | shell helpers: `E` (emacsclient eval), `cap`, `say`, `keys`, `typ`, `waitfor`, `shot`, `front` |
+| `lib.sh` | shell helpers: `E` (emacsclient eval), `cap`, `say`, `keys`, `typ`, `waitfor`, `shot`, `front`; puts `$TOUR/bin` first on `PATH` |
 | `tour.el` | caption side window and the key feeder (`tour-keys`, `tour-type`, `tour-busy-p`, `tour-select`, `tour-xray-header`, …) |
 | `playground/` | `src/` (small Express app: server.js, routes.js, flow.js), `pack/` (Injection.ql path problem, Expressions.ql ~291-row table, Functions.ql x-ray subject), `README.org` |
 
@@ -31,7 +32,7 @@ Everything lives in this skill directory and is copied to a playground (`$TOUR`,
 
 ## How to present
 
-1. `bash .github/skills/emacs-codeql-tour/setup.sh` from the repository root (optionally a REF such as a feature branch), then `$TOUR/start.sh`.
+1. `export TOUR=${TOUR:-/tmp/tour}`, then `bash .github/skills/emacs-codeql-tour/setup.sh` from the repository root (optionally a REF such as a feature branch), then `$TOUR/start.sh`.
 2. **Rehearse first** without fanfare: `$TOUR/show.sh > $TOUR/dry.log 2>&1` (about 7 minutes; run the tool with a long `initial_wait`). Then check:
    - the log has no `timeout:` or `keys stuck` lines;
    - `*Messages*` has no unexpected errors: `E '(with-current-buffer "*Messages*" (buffer-string))'`;
@@ -55,7 +56,8 @@ When the user points out something odd in the show, find out whether it is the s
 
 ## Environment notes
 
-- The tour Emacs is a GUI Emacs with the user's full config. Set `EMACS_APP` when `start.sh` finds the wrong one.
+- The tour Emacs is a GUI Emacs with the user's full config. Set `EMACS_APP` and rerun `setup.sh` when it picks the wrong one (the build is compiled by that same Emacs).
+- `timeout` is GNU coreutils, which stock macOS lacks: `setup.sh` links `gtimeout` or writes a small Perl stand-in into `$TOUR/bin`.
 - The show types **evil** keys (normal state: `j`, `w`, `g g`, `/`, `r 1`, `] h`), so it needs evil-mode on in that config; `start.sh` warns when it's off. The control panel key and the minibuffer key for directories are read from the config.
 - The scripts are macOS-specific in places: `front` and `shot` use `osascript`, `screencapture` and `sips`.
 - `overlay.el` deliberately skips `ql-tree-sitter.el`. Its `tsc` module in `~/.emacs.d/straight` may be built for another architecture, and loading it aborts the overlay before the server starts. The symptom is `start.sh` saying "not up".

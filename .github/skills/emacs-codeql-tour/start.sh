@@ -1,24 +1,14 @@
 #!/bin/bash
 # (Re)start the tour Emacs with the user's config plus the tour overlay, fresh state.
 TOUR=${TOUR:-/tmp/tour}
-# EMACS_APP: an Emacs.app or an Emacs binary; else the first GUI Emacs found
-emacs_bin() {
-  if [ -n "$EMACS_APP" ]; then
-    case "$EMACS_APP" in *.app|*.app/) echo "${EMACS_APP%/}/Contents/MacOS/Emacs" ;; *) echo "$EMACS_APP" ;; esac; return
-  fi
-  for a in /usr/local/Cellar/emacs-mac*/*/Emacs.app /opt/homebrew/Cellar/emacs-mac*/*/Emacs.app \
-           /usr/local/opt/emacs-plus*/Emacs.app /opt/homebrew/opt/emacs-plus*/Emacs.app /Applications/Emacs.app; do
-    [ -x "$a/Contents/MacOS/Emacs" ] && { echo "$a/Contents/MacOS/Emacs"; return; }
-  done
-  command -v emacs
-}
-EMACS_BIN=$(emacs_bin)
+. "$TOUR/lib.sh" || exit 1
+EMACS_BIN=$(cat "$TOUR/emacs-bin")   # recorded by setup.sh (EMACS_APP)
 if emacsclient -s ecql-tour --eval t >/dev/null 2>&1; then
   timeout 10 emacsclient -s ecql-tour --eval '(kill-emacs)' >/dev/null 2>&1; sleep 3
 fi
 rm -rf "$TOUR/state" && mkdir -p "$TOUR/state"
 cp "$TOUR"/pristine/*.ql "$TOUR"/pack/
-cd "$TOUR"
+cd "$TOUR" || exit 1
 "$EMACS_BIN" -l "$TOUR/overlay.el" >"$TOUR/emacs.log" 2>&1 &
 echo $! > "$TOUR/emacs.pid"
 for i in $(seq 1 90); do

@@ -1,5 +1,6 @@
 #!/bin/sh
-cd /tmp/cfg-pg/demo
+cd /tmp/cfg-pg/demo || exit 1
+PATH=/tmp/cfg-pg/bin:$PATH
 E=./e.sh
 wait_for() { for i in $(seq 1 ${2:-60}); do sleep 3; [ "$($E "$1" 10)" = "t" ] && return 0; done; echo "TIMEOUT waiting for $1"; }
 timeout 20 emacsclient -s ecql-cfg --eval '(kill-emacs)' >/dev/null 2>&1; sleep 3

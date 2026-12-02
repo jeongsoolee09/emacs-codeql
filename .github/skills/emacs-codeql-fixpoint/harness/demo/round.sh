@@ -1,6 +1,7 @@
 #!/bin/sh
 # One demo round: fresh playground Emacs from the fork's HEAD, then every step.
-cd /tmp/cfg-pg/demo
+cd /tmp/cfg-pg/demo || exit 1
+PATH=/tmp/cfg-pg/bin:$PATH
 E=./e.sh
 wait_for() { # FORM TRIES
   for i in $(seq 1 ${2:-60}); do sleep 3; [ "$($E "$1" 10)" = "t" ] && return 0; done; echo "TIMEOUT waiting for $1"; }

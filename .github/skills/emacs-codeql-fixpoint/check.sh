@@ -2,6 +2,8 @@
 # check.sh: byte-compile emacs-codeql and run all its tests, in a copy of the checkout.
 #   FORK (default: the repository holding this skill); load path from /tmp/orgql-lp (setup.sh writes it)
 set -e
+# the playground's emacs (setup.sh), so the tests run in the Emacs the playground uses
+[ -d /tmp/cfg-pg/bin ] && PATH=/tmp/cfg-pg/bin:$PATH
 SRC=${FORK:-$(git -C "$(dirname "$0")" rev-parse --show-toplevel)}
 LP=$(cat /tmp/orgql-lp)
 rm -rf /tmp/ecql-check && mkdir /tmp/ecql-check && cp "$SRC"/*.el /tmp/ecql-check && cp -r "$SRC"/test /tmp/ecql-check

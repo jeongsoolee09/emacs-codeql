@@ -19,7 +19,8 @@ What this skill is for:
 
 Environment overrides:
 - `FORK` (default: this repository). `setup.sh` records it in `/tmp/cfg-pg/fork`, and `rebuild.sh` copies the **working tree** `*.el` and `queries/` from there.
-- `EMACS_APP`: an `Emacs.app` or an Emacs binary (default: the first GUI Emacs found, e.g. emacs-mac or emacs-plus from Homebrew, or `/Applications/Emacs.app`). Recorded in `/tmp/cfg-pg/emacs-bin`.
+- `EMACS_APP`: an `Emacs.app` or an Emacs binary (default: the first GUI Emacs found, e.g. emacs-mac or emacs-plus from Homebrew, or `/Applications/Emacs.app`, else `emacs` on `PATH`). Recorded in `/tmp/cfg-pg/emacs-bin`.
+- `/tmp/cfg-pg/bin` comes first on the scripts' `PATH`. Its `emacs` runs that same Emacs, so the batch compiles in `rebuild.sh` and `check.sh` match the playground. It also gets `timeout` (GNU coreutils, which stock macOS lacks: `gtimeout` or a small Perl stand-in) and `emacsclient` (from the `Emacs.app`) when the system has none.
 - `EMACS_LP`: `-L` flags for the dependencies (org-ql and friends). Default: from `~/.emacs.d/straight/build` or `~/.emacs.d/elpa`. Recorded in `/tmp/orgql-lp`.
 
 How the playground Emacs is built:

@@ -2,8 +2,9 @@
 # Build the tour playground in $TOUR (default /tmp/tour).
 #   setup.sh [REF]
 # REF is a git ref of emacs-codeql to build; without one the working tree is built.
-# FORK (the emacs-codeql checkout; default: the repository holding this skill) and
-# EMACS_LP (load path flags for batch compiling) can be set in the environment.
+# Environment: FORK (the emacs-codeql checkout; default: the repository holding this skill),
+# EMACS_LP (load path flags for batch compiling) and EMACS_APP (the Emacs to use, an Emacs.app
+# or a binary; default: the first GUI Emacs found).
 set -e
 SKILL=$(cd "$(dirname "$0")" && pwd)
 TOUR=${TOUR:-/tmp/tour}
@@ -19,6 +20,13 @@ deps_lp() {
 EMACS_LP=${EMACS_LP:-$(deps_lp)}
 
 mkdir -p "$TOUR"
+. "$SKILL/lib.sh"
+EMACS_BIN=$(emacs_bin)
+[ -n "$EMACS_BIN" ] || { echo "no Emacs found: set EMACS_APP to an Emacs.app or an Emacs binary"; exit 1; }
+echo "$EMACS_BIN" > "$TOUR/emacs-bin"
+mkshims "$TOUR/bin" "$EMACS_BIN"
+echo "emacs: $EMACS_BIN"
+
 cp "$SKILL"/tour.el "$SKILL"/show.sh "$SKILL"/lib.sh "$SKILL"/start.sh "$TOUR"/
 chmod +x "$TOUR"/*.sh
 cp "$SKILL"/playground/README.org "$TOUR"/

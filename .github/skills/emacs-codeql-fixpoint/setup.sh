@@ -32,10 +32,40 @@ emacs_bin() {
            /usr/local/opt/emacs-plus*/Emacs.app /opt/homebrew/opt/emacs-plus*/Emacs.app /Applications/Emacs.app; do
     [ -x "$a/Contents/MacOS/Emacs" ] && { echo "$a/Contents/MacOS/Emacs"; return; }
   done
-  command -v emacs
+  PATH=${PATH#"$P/bin:"} command -v emacs || true
 }
-emacs_bin > $P/emacs-bin
-echo "fork: $FORK"; echo "emacs: $(cat $P/emacs-bin)"
+EMACS_BIN=$(emacs_bin)
+[ -n "$EMACS_BIN" ] || { echo "no Emacs found: set EMACS_APP to an Emacs.app or an Emacs binary"; exit 1; }
+echo "$EMACS_BIN" > $P/emacs-bin
+
+# $P/bin, first on the scripts' PATH: `emacs` (batch compiles) runs the same Emacs as the
+# playground, and `timeout`/`emacsclient` are supplied when the system lacks them
+mkshims() { # DIR EMACS
+  mkdir -p "$1" && rm -f "$1/emacs" "$1/timeout" "$1/emacsclient"
+  local p=${PATH#"$1:"}
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$2" > "$1/emacs" && chmod +x "$1/emacs"
+  if ! PATH=$p command -v timeout >/dev/null; then
+    if PATH=$p command -v gtimeout >/dev/null; then ln -s "$(PATH=$p command -v gtimeout)" "$1/timeout"
+    else cat > "$1/timeout" <<'PERL'
+#!/usr/bin/perl
+# timeout SECS COMMAND...: a stand-in for GNU timeout (exit 124 when the time runs out)
+my $s = shift; my $p = fork // die "fork: $!";
+if (!$p) { exec @ARGV or exit 127 }
+$SIG{ALRM} = sub { kill 'TERM', $p; exit 124 }; alarm $s;
+waitpid $p, 0; exit($? & 127 ? 128 + ($? & 127) : $? >> 8);
+PERL
+      chmod +x "$1/timeout"
+    fi
+  fi
+  if ! PATH=$p command -v emacsclient >/dev/null; then
+    # next to the binary, in Emacs.app/Contents/MacOS/bin, or in the bin/ beside a Homebrew Emacs.app
+    d=$(dirname "$2")
+    for c in "$d/emacsclient" "$d/bin/emacsclient" "$d/../../../bin/emacsclient" ""; do [ -x "$c" ] && break; done
+    if [ -n "$c" ]; then ln -s "$c" "$1/emacsclient"; else echo "WARNING: no emacsclient found"; fi
+  fi
+}
+mkshims $P/bin "$EMACS_BIN"
+echo "fork: $FORK"; echo "emacs: $EMACS_BIN"
 
 (cd $P/pack && codeql pack install >/dev/null 2>&1) && echo "pack ok"
 if [ ! -f $P/db/codeql-database.yml ] || [ $P/src/flow.js -nt $P/db/codeql-database.yml ]; then

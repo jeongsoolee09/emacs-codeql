@@ -1,6 +1,7 @@
 #!/bin/sh
 # x-ray profiling round: warm run, cold run, pin, edit, cold run against baseline, hot steps, hotspots.
-cd /tmp/cfg-pg/demo
+cd /tmp/cfg-pg/demo || exit 1
+PATH=/tmp/cfg-pg/bin:$PATH
 E=./e.sh
 ready() { for i in $(seq 1 60); do sleep 2; [ "$($E '(xd-ready)' 10)" = t ] && return 0; done; echo "TIMEOUT"; }
 newcosts() { for i in $(seq 1 120); do sleep 2; [ "$($E '(xp-new-costs)' 10)" = t ] && return 0; done; echo "TIMEOUT costs"; }

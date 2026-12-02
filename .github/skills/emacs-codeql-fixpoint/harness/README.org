@@ -4,10 +4,10 @@ This Emacs is your full config plus =overlay.el=, which loads the build of
 the emacs-codeql working tree in =/tmp/live-build= and sets
 =codeql-graph-format= to ="text"=.
 
-Already set up: =pack/Scratch.ql= has a query server running with the
-JavaScript database =/tmp/cfg-pg/db= registered, and =flow.js= from its
-source archive is open, next to =*codeql-graph: ast-flow.js*=, the AST of
-=flow.js= as a graph with the =let s;= node of =sign= selected.
+After the first steps of =demo/round.sh=, =pack/Scratch.ql= has a query
+server running with the JavaScript database =/tmp/cfg-pg/db= registered, and
+=flow.js= from its source archive is open, next to =*codeql-graph: ast-flow.js*=,
+the AST of =flow.js= as a graph.
 
 * Try it
 1. Switch to =flow.js= and put point inside a function, e.g. in =sign=.
@@ -63,8 +63,9 @@ The server name is =ecql-cfg=.
   =S-TAB= (evil: zR) expands all. Point in flow.js inside a collapsed function selects it.
 
 * Demo loop (demo/)
-- =demo/round.sh > demo/roundN.log= : kills the playground Emacs, rebuilds /tmp/live-build from the
-  fork's HEAD (+ afqb patch), starts fresh, and drives ~29 scripted steps (demo/demo.el) through
+- =demo/all.sh N= runs every scenario script, logging to /tmp/fp/N/. Each script (e.g.
+  =demo/round.sh=) kills the playground Emacs, rebuilds /tmp/live-build from the fork's working
+  tree (=demo/rebuild.sh=), starts fresh, and drives scripted steps (=demo/*.el=) through
   emacsclient. Unexpected minibuffer prompts are trapped and reported as PROMPTS; a hung Emacs
   stops the round ("not responding").
 
