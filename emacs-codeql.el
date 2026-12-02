@@ -11586,9 +11586,8 @@ says should share it."
              ;; spawn in the remote context if need be
              (let* ((default-directory default-directory)
                     (cmd (codeql--query-server-cmd cmd)))
-               (if codeql-verbose-commands
-                   (message "Starting query server with: %s" cmd)
-                 (message "Starting query server..."))
+               (when codeql-verbose-commands
+                 (message "Starting query server with: %s" cmd))
                (codeql--make-server-process
                 'utf-8-emacs-unix
                 :name name
