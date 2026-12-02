@@ -3685,7 +3685,7 @@ As strings of their rows, texts and faces."
                            (lambda (format &rest args) (setq said (apply #'format-message format args)))))
                   (codeql-test--xray-goto (codeql-test--xray-view state 0) 1)
                   (codeql-xray-next-hot)
-                  (should (equal said "The steps and their counts are in the RA"))
+                  (should (equal said "The steps and their counts are in the RA: TAB goes there"))
                   (setf (codeql-xray--view-hot (nth 1 (codeql-xray-views state))) nil)
                   (codeql-test--xray-goto ra 1)
                   (codeql-xray-next-hot)
@@ -3999,6 +3999,21 @@ As strings of their rows, texts and faces."
                               (cadr (should-error (codeql--run-templated-query
                                                    :javascript "printCfg" "/src/a.js" nil)
                                                   :type 'user-error)))))))
+
+(ert-deftest codeql-test-clear-cache-says-which-database ()
+  "A cleared cache names the database, not only the server's words."
+  (codeql-test--with-query-buffer
+    (setq codeql--active-database "/w/db-js/"
+          codeql--database-dataset-folder "/w/db-js/db-javascript")
+    (cl-letf (((symbol-function 'codeql--require-query-server) #'ignore)
+              ((symbol-function 'codeql--query-server-current-or-error) #'ignore)
+              ((symbol-function 'codeql--query-server-next-progress-id) (lambda () 1))
+              ((symbol-function 'codeql--jsonrpc-async-request)
+               (lambda (&rest args)
+                 (funcall (plist-get (cdddr args) :success-fn)
+                        '(:deletionMessage "Purged everything.")))))
+      (should (equal (codeql-test--said (codeql-database-clear-cache))
+                     "Cleared the evaluation cache of /w/db-js/: Purged everything.")))))
 
 (provide 'emacs-codeql-test)
 ;;; emacs-codeql-test.el ends here

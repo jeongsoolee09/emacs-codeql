@@ -9536,9 +9536,10 @@ non-nil when the cache was cleared, nil when it wasn't."
      :timeout codeql-query-server-timeout
      :success-fn
      (jsonrpc-lambda (&key deletionMessage &allow-other-keys)
-       (message "%s" (or deletionMessage
-                         (format "Cleared the cache of %s"
-                                 (buffer-local-value 'codeql--active-database buffer))))
+       (let ((database (buffer-local-value 'codeql--active-database buffer)))
+         (if deletionMessage
+             (message "Cleared the evaluation cache of %s: %s" database deletionMessage)
+           (message "Cleared the evaluation cache of %s" database)))
        (funcall callback t))
      :error-fn
      (jsonrpc-lambda (&key code message &allow-other-keys)
@@ -14297,7 +14298,8 @@ Or makes, in the last run of the query, see `codeql-performance-blowup'."
          (substitute-command-keys
           "No counts of the steps: \\<codeql-xray-mode-map>\\[codeql-xray-run-query] runs the query"))
         ((not (equal (codeql-xray--view-kind view) "RA"))
-         "The steps and their counts are in the RA")
+         (substitute-command-keys
+          "The steps and their counts are in the RA: \\<codeql-xray-mode-map>\\[codeql-xray-other] goes there"))
         (t
          (substitute-command-keys
           "No step of the last run counted tuples, as it read them from the cache: \\<codeql-xray-mode-map>\\[codeql-xray-run-query-cold] runs it cold"))))
