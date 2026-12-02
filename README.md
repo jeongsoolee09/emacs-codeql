@@ -1,8 +1,23 @@
 # emacs-codeql
 
+> Keep the guesswork out of CodeQL development. See how your query works right in front of you.
+
 An emacs package for writing and testing [CodeQL](https://codeql.github.com/) queries.
 
 ![screenshot](img/codeql-dot-el.png?raw=true "emacs-codeql")
+
+## Direction
+
+The motto above is also the direction of the package. Writing a query raises questions that are otherwise answered by guessing, or by a trip to logs, a terminal or another tool. Each feature answers one of them in Emacs, next to the query and the code it runs on:
+
+- **What does my query turn into?** The [Query X-Ray](#query-x-ray) shows the DIL and RA of each definition beside the query, in step with point.
+- **Where does the time go?** The x-ray puts timings, rows and tuple counts on the code that made them. Hotspots, cold runs and a pinned baseline tell what an edit did.
+- **Why is this a result?** Alerts, related locations and path steps can be stepped through and opened in the source archive, and path graphs show where paths part and join.
+- **What does CodeQL see in the code?** [AST graphs](#graph-results-and-the-cfg-viewer) follow point in the source, and AST and CFG graphs show the source of the selected node.
+- **What changed?** Saving marks the changed and new blocks of the x-ray, each run is compared with the last, and two runs' results can be compared.
+- **Why didn't that work?** A command says what is missing, like a query server or a database, rather than failing silently, and warns before a result set gets too large to render.
+
+New features, and features ported from elsewhere, should remove a guess and show the answer where the user already is.
 
 ## Features
 

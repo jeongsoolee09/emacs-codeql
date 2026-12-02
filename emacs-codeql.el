@@ -24,6 +24,9 @@
 
 ;;; Commentary:
 
+;; Keep the guesswork out of CodeQL development.  See how your query
+;; works right in front of you.
+;;
 ;; This package is a very early version of modern CodeQL support for emacs.
 ;;
 ;; It operates three major components:

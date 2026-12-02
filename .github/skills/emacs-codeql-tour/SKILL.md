@@ -47,6 +47,7 @@ When the user points out something odd in the show, find out whether it is the s
 
 ## Extending the show
 
+- The show demonstrates the package's direction: "Keep the guesswork out of CodeQL development. See how your query works right in front of you." (README, "Direction"). Build each act around a question a query writer would otherwise guess at, and show the answer appearing beside the query or the source.
 - Add steps with `cap ACT TITLE LINES…` (new act) or `say LINES…` (narration), `keys "KBD" "label"` (a `kbd` string; the label shows on the caption), `typ "text"` (typed into the minibuffer or buffer), `pause N`, and `waitfor 'ELISP' SECS` for async work (query runs, compiles).
 - Keys go to the **selected window**: use `E '(tour-select "regexp")'` before typing into a specific buffer. Anchor the regexp (`"^flow.js$"`): graph buffers are named after their file, like `*codeql-graph: ast-flow.js*`. Running a query selects its results window, so re-select the x-ray column afterwards.
 - Keep the captions **accurate to current behavior**. For example, the query buffers of a pack *share* one query server and database; don't say each buffer has its own.

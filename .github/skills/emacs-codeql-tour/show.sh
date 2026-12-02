@@ -218,6 +218,6 @@ say "q closes the x-ray, and the query is back."
 keys "q" "q  close"; pause 3
 cap "Fin" "That's the tour" \
   "Control panel, path graphs, table operations, CFG and AST graphs, and the x-ray." \
-  "Thanks for watching!"
+  "Keep the guesswork out of CodeQL development. Thanks for watching!"
 log "done"
 fi
