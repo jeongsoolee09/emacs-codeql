@@ -23,7 +23,7 @@ Everything lives in this skill directory and is copied to a playground (`$TOUR`,
 
 ## The acts
 
-1. **Control panel** — open Injection.ql, `C-c q` (the user's `codeql-transient-binding`), `s s` start server, `d` register `../db` (`M-RET` to take the directory as typed).
+1. **Control panel** — open Injection.ql, the control panel on `codeql-transient-binding` (read from the tour Emacs; `C-c C-d` by default), `s s` start server, `d` register `../db` (`M-RET` under vertico to take the directory as typed, else `RET`).
 2. **Path problems** — `C-c C-q r`, results; `/cmd.trim`, `M-x codeql-results-path-graph`; `j j k j j j` with follow-source; `q`.
 3. **Tables** — Expressions.ql shares the pack's server and database; pages `C-c C-n/C-p`; sort `kind, line desc`; filters `kind ~ Call`, `file = server.js`; columns `line, text`; reset `C-c C-k`.
 4. **CFG/AST** — `C-c C-q f flow.js`, `g g /function sumTo`, `M-x codeql-view-cfg`; `s guard`, `l`/`h`, `TAB` collapse/expand; `M-x codeql-view-ast-graph` following point in the source.
@@ -55,10 +55,11 @@ When the user points out something odd in the show, find out whether it is the s
 
 ## Environment notes
 
-- The tour Emacs is a GUI Emacs with the user's full config (on the author's machine: emacs-mac with evil, vertico and consult). Set `EMACS_APP` when `start.sh` finds the wrong one.
+- The tour Emacs is a GUI Emacs with the user's full config. Set `EMACS_APP` when `start.sh` finds the wrong one.
+- The show types **evil** keys (normal state: `j`, `w`, `g g`, `/`, `r 1`, `] h`), so it needs evil-mode on in that config; `start.sh` warns when it's off. The control panel key and the minibuffer key for directories are read from the config.
 - The scripts are macOS-specific in places: `front` and `shot` use `osascript`, `screencapture` and `sips`.
 - `overlay.el` deliberately skips `ql-tree-sitter.el`. Its `tsc` module in `~/.emacs.d/straight` may be built for another architecture, and loading it aborts the overlay before the server starts. The symptom is `start.sh` saying "not up".
 - `overlay.el` bypasses `codeql--search-paths-from-codeql-config`: a `--search-path` in `~/.config/codeql/config` that doesn't exist makes opening any query error. Remove that advice once the package tolerates missing paths.
-- `front` raises the tour Emacs via `osascript`. System Events can't list windows (no assistive access), so check the screen with `screencapture` (`shot`).
+- `front` raises the tour Emacs via `osascript`. Listing windows through System Events needs assistive access, which the terminal may not have, so check the screen with `screencapture` (`shot`).
 - First x-ray compile is ~16 s; the first cold run after server start ~15 s; `waitfor` timeouts allow for that.
 - Kill a stuck tour Emacs by its PID (`$TOUR/emacs.pid`), and its `java` children by PID, never by name.

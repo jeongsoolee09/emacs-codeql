@@ -37,7 +37,7 @@ source archive is open, next to =*codeql-graph: ast-flow.js*=, the AST of
 From =Scratch.ql=, =C-c C-q f= opens any file of the source archive.
 
 * Control panel and query commands
-- =C-c q= in =Scratch.ql= opens the control panel: server and database
+- =codeql-transient-binding= (=C-c C-d= by default) in =Scratch.ql= opens the control panel: server and database
   status on top, then server / database / config settings only.
 - Queries run from =C-c C-q= (=codeql-command-map=): =r= run, =e= quick
   eval, =p= predicate, =n= count, =c= cancel, =h= history, =R= REPL, ...

@@ -26,7 +26,8 @@ How the playground Emacs is built:
 - It is the user's **full** `~/.emacs.d` config plus `overlay.el`.
 - `overlay.el` loads `/tmp/live-build/{emacs-codeql,ob-codeql}.elc`, sets `codeql-state-dir` to `/tmp/cfg-pg/state/` and starts the server `ecql-cfg`.
 - It bypasses `codeql--search-paths-from-codeql-config`: a `--search-path` in `~/.config/codeql/config` that doesn't exist makes opening any query error.
-- Don't use `-Q`: the user's config (evil, vertico and so on) is part of what is being tested.
+- Don't use `-Q`: the user's config is part of what is being tested.
+- The scripts type **evil** keys (normal state: `j`, `]h`, `gd`, `/`), so the config needs evil-mode on. `rebuild.sh` prints a `WARNING` that `scan.sh` reports when it's off.
 
 Rerun `setup.sh` after a reboot, or to pick up harness changes committed from another machine.
 
@@ -85,9 +86,9 @@ It then drops the **known noise**:
 4. If the fix lands low in a stack of branches, rebase the branches above it.
 5. Run the next round, `./all.sh N+1`, then `./diff.sh N N+1`.
 6. Repeat until `scan.sh` is empty and the diff only shows expected changes. That round is the fixpoint.
-7. Push each touched branch, then verify with `git ls-remote`:
+7. Push each touched branch (`git push origin BRANCH`), then verify that `git ls-remote origin BRANCH` shows the pushed commit. If the remote needs credentials that the shell can't prompt for, push over HTTPS with the GitHub CLI's helper:
    ```sh
-   GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c credential.helper='!gh auth git-credential' push -q https://github.com/jeongsoolee09/emacs-codeql.git BRANCH < /dev/null
+   GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c credential.helper='!gh auth git-credential' push -q "$(git remote get-url origin | sed 's#^git@github.com:#https://github.com/#')" BRANCH < /dev/null
    ```
    Never merge into `main` without the user's explicit approval.
 8. Report:

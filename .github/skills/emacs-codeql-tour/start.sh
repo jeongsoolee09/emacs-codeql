@@ -24,7 +24,11 @@ echo $! > "$TOUR/emacs.pid"
 for i in $(seq 1 90); do
   sleep 1
   if emacsclient -s ecql-tour --eval '(featurep (quote tour))' 2>/dev/null | grep -q t; then
-    echo "up after ${i}s, pid $(cat "$TOUR/emacs.pid")"; exit 0
+    echo "up after ${i}s, pid $(cat "$TOUR/emacs.pid")"
+    # the show types evil (normal state) keys, like j, w and gg
+    [ "$(emacsclient -s ecql-tour --eval '(and (bound-and-true-p evil-mode) t)')" = t ] ||
+      echo "WARNING: evil-mode is off in the tour Emacs; the acts typing evil keys will go astray"
+    exit 0
   fi
 done
 echo "not up: see $TOUR/emacs.log, or run (with-output-to-string (backtrace)) through emacsclient"; exit 1

@@ -22,5 +22,5 @@ $E '(xp-mark)' >/dev/null; $E '(xp-in-ra "P")'; newcosts; sleep 2
 $E '(list :hdr (xp-hdr) :was (xp-was) :src (xd-src-costs))'; errs
 echo "=== warm rerun vs baseline"; $E '(xp-mark)' >/dev/null; $E '(xd-run)'; newcosts; sleep 2; $E '(xp-hdr)'; errs
 echo "=== hotspots"; $E '(progn (select-window (get-buffer-window (xd-view "RA"))) (list (demo-key "H") (buffer-name) (buffer-substring-no-properties (point-min) (save-excursion (goto-char (point-min)) (line-end-position)))))'; errs
-echo "=== b unpin in hotspots"; $E '(with-current-buffer (window-buffer (selected-window)) (list (buffer-name) evil-state (demo-key "b") (and codeql--performance-baseline t) (current-message)))'; sleep 3; $E '(progn (quit-window) (list (xp-hdr) (xd-windows)))'; errs
+echo "=== b unpin in hotspots"; $E '(with-current-buffer (window-buffer (selected-window)) (list (buffer-name) (bound-and-true-p evil-state) (demo-key "b") (and codeql--performance-baseline t) (current-message)))'; sleep 3; $E '(progn (quit-window) (list (xp-hdr) (xd-windows)))'; errs
 echo "=== clear-cache alone"; $E '(with-current-buffer xd-src (codeql-database-clear-cache (lambda (ok) (setq xp-cleared ok))) t)'; sleep 5; $E '(list (bound-and-true-p xp-cleared) (current-message))'; errs

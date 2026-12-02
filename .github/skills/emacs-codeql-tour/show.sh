@@ -7,6 +7,10 @@ pause() { sleep "${1:-3}"; }
 open_file() { keys "C-x C-f" "C-x C-f  find-file"; typ "$1"; keys "RET"; pause 2; }
 log() { echo "[$(date +%T)] $*"; }
 
+# the control panel key, and the key taking a directory as typed in the minibuffer (vertico or not)
+PANEL=$(E 'codeql-transient-binding' | tr -d '"')
+DIRKEY=$(E '(if (bound-and-true-p vertico-mode) "M-RET" "RET")' | tr -d '"')
+
 # the x-ray act edits Functions.ql; start each show from the pristine query
 cp "$TOUR/pristine/Functions.ql" "$TOUR/pack/Functions.ql"
 
@@ -20,9 +24,9 @@ open_file "pack/Injection.ql"
 say "Injection.ql is a path problem: a taint-tracking configuration, from request data" \
     "to the command of child_process.exec or the path of fs.readFileSync."
 pause 5
-say "C-c q opens the control panel. It shows the server and database of this buffer:" \
+say "$PANEL opens the control panel. It shows the server and database of this buffer:" \
     "nothing yet."
-keys "C-c q" "C-c q  control panel"; pause 4
+keys "$PANEL" "$PANEL  control panel"; pause 4
 say "s starts a query server. Its options are a transient of their own." \
     "Defaults are fine, so s again."
 keys "s" "s  server options"; pause 3
@@ -30,14 +34,14 @@ keys "s" "s  start"
 waitfor '(buffer-local-value (quote codeql--query-server) (get-buffer "Injection.ql"))' 90
 pause 2
 say "Now the database: d registers one. It's the CodeQL database of a small Express app."
-keys "C-c q" "C-c q"; pause 2
+keys "$PANEL" "$PANEL"; pause 2
 keys "d" "d  register a database"; pause 1
 typ "../db"; pause 1
-keys "M-RET" "M-RET  take the directory as typed"
+keys "$DIRKEY" "$DIRKEY  take the directory as typed"
 waitfor '(buffer-local-value (quote codeql--active-database) (get-buffer "Injection.ql"))' 60
 pause 2
 say "The panel now shows the server and the database."
-keys "C-c q" "C-c q"; pause 4
+keys "$PANEL" "$PANEL"; pause 4
 keys "C-g" "C-g"; pause 1
 fi
 
@@ -79,7 +83,7 @@ cap "Act 3 of 5" "Tables: pages, sort, filter, columns" \
   "It's in the same pack as Injection.ql, so it shares its server and database."
 pause 4
 open_file "$TOUR/pack/Expressions.ql"
-keys "C-c q" "C-c q  shared, nothing to set up"; pause 4
+keys "$PANEL" "$PANEL  shared, nothing to set up"; pause 4
 keys "C-g" "C-g"
 keys "C-c C-q r" "C-c C-q r  run the query"
 waitfor '(tour-buffer "codeql-org-results:Expressions")' 180
