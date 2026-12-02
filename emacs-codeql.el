@@ -386,7 +386,9 @@ emacs-codeql requires eglot 20220326.2143 or newer from MELPA."
   :group 'emacs-codeql)
 
 (defcustom codeql-verbose-commands nil
-  "Be verbose about which commands we're running at any given time."
+  "Be verbose about which commands we're running at any given time.
+This also shows debugging traces, such as the ids of query server
+requests and the roots of source archives."
   :type 'boolean
   :group 'emacs-codeql)
 
@@ -610,7 +612,8 @@ the decision is cached per host, see `codeql-clear-cli-cache'."
    ;; decide whether we want to use the gh cli to run our codeql commands
    ((and codeql-use-gh-codeql-extension-when-available
          (codeql--gh-codeql-cli-available-p))
-    (message "Enabling gh cli codeql extension use.")
+    (when codeql-verbose-commands
+      (message "Enabling gh cli codeql extension use."))
     (list (executable-find "gh" (file-remote-p default-directory)) "codeql"))
    ;; if we're in a remote context, make absolutely sure we know where the cli lives
    ((file-remote-p default-directory)
@@ -1996,8 +1999,9 @@ and GVFS is running, otherwise the archive is extracted instead."
 (defun codeql--database-extract-source-archive-zip (trusted-root)
   "Mount or extract a database source zip archive, ensuring TRUSTED-ROOT."
   (cl-assert (eq major-mode 'ql-tree-sitter-mode) t)
-  (message "archive-root: %s" (codeql--file-truename codeql--database-source-archive-root))
-  (message "trusted-root: %s" (codeql--file-truename trusted-root))
+  (when codeql-verbose-commands
+    (message "archive-root: %s" (codeql--file-truename codeql--database-source-archive-root))
+    (message "trusted-root: %s" (codeql--file-truename trusted-root)))
   (cond
    ((and (>= emacs-major-version 27) (eq system-type 'gnu/linux)
          (codeql--source-archive-zip-browsable-p codeql--database-source-archive-zip))
@@ -4574,7 +4578,7 @@ highlighted for a missing file or location."
     ;; source archive files are for browsing only!
     (unless buffer-read-only
       (setq buffer-read-only t))
-    (message "Activated CodeQL source archive xref bindings in %s"
+    (message "%s is from the database's source archive (read-only): M-. and M-? ask the database for definitions and references, M-> for the AST"
              (file-name-nondirectory (buffer-file-name)))
     (setq codeql--xref-has-bindings t)))
 
@@ -4786,7 +4790,8 @@ Our implementation simply returns the thing at point as a candidate."
   ;; disable eglot-ensure
   (cl-letf (((symbol-function #'eglot-ensure)
              (lambda ()
-               (message "Disabled eglot for codeql org link."))))
+               (when codeql-verbose-commands
+                 (message "Disabled eglot for codeql org link.")))))
     (let ((value (let ((codeql--inhibit-lsp t))
                    (find-file-noselect filename nil nil wildcards)))
           (show (if codeql--find-file-same-window
@@ -8813,13 +8818,15 @@ was analyzed.  Raw BQRS results are shown decoded."
 (defvar-local codeql--query-server-jsonrpc-current-connection nil)
 
 (defun codeql--query-server-jsonrpc-register-request (id connection deferred)
-  (message "Registering jsonrpc request: %s" id)
+  (when codeql-verbose-commands
+    (message "Registering jsonrpc request: %s" id))
   (setq codeql--query-server-jsonrpc-current-id id)
   (setq codeql--query-server-jsonrpc-current-connection connection)
   (setq codeql--query-server-jsonrpc-current-deferred deferred))
 
 (defun codeql--query-server-jsonrpc-unregister-request ()
-  (message "Unregistering jsonrpc request: %s" codeql--query-server-jsonrpc-current-id)
+  (when codeql-verbose-commands
+    (message "Unregistering jsonrpc request: %s" codeql--query-server-jsonrpc-current-id))
   (setq codeql--query-server-jsonrpc-current-id nil)
   (setq codeql--query-server-jsonrpc-current-connection nil)
   (setq codeql--query-server-jsonrpc-current-deferred nil))
@@ -11579,7 +11586,9 @@ says should share it."
              ;; spawn in the remote context if need be
              (let* ((default-directory default-directory)
                     (cmd (codeql--query-server-cmd cmd)))
-               (message "Starting query server with: %s" cmd)
+               (if codeql-verbose-commands
+                   (message "Starting query server with: %s" cmd)
+                 (message "Starting query server..."))
                (codeql--make-server-process
                 'utf-8-emacs-unix
                 :name name

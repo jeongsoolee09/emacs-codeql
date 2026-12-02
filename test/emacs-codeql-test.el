@@ -3830,5 +3830,33 @@ As strings of their rows, texts and faces."
       (should (eq (car said) 'quiet))
       (should-not warnings))))
 
+(ert-deftest codeql-test-debug-traces-need-verbose-commands ()
+  "Request ids and the like reach the echo area only with `codeql-verbose-commands'."
+  (let ((shown nil))
+    (cl-letf (((symbol-function 'message)
+               (lambda (fmt &rest args) (when fmt (push (apply #'format fmt args) shown)))))
+      (with-temp-buffer
+        (let ((codeql-verbose-commands nil))
+          (codeql--query-server-jsonrpc-register-request 7 nil nil)
+          (codeql--query-server-jsonrpc-unregister-request))
+        (should-not shown)
+        (let ((codeql-verbose-commands t))
+          (codeql--query-server-jsonrpc-register-request 7 nil nil)
+          (codeql--query-server-jsonrpc-unregister-request))
+        (should (equal (reverse shown) '("Registering jsonrpc request: 7"
+                                         "Unregistering jsonrpc request: 7")))))))
+
+(ert-deftest codeql-test-source-archive-file-says-what-it-is ()
+  "A source archive file says that it is one and which keys ask the database."
+  (let ((shown nil))
+    (cl-letf (((symbol-function 'message)
+               (lambda (fmt &rest args) (when fmt (push (apply #'format fmt args) shown)))))
+      (with-temp-buffer
+        (setq buffer-file-name "/tmp/src/flow.js")
+        (codeql--set-local-xref-bindings)
+        (setq buffer-file-name nil)
+        (should (string-match-p "\\`flow.js is from the database's source archive.*M-\\..*definitions"
+                                (car shown)))))))
+
 (provide 'emacs-codeql-test)
 ;;; emacs-codeql-test.el ends here
