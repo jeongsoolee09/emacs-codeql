@@ -1965,9 +1965,7 @@ Return the path of the dot file, or nil on failure."
                           (executable-find "zipinfo" (file-remote-p default-directory))
                           codeql--database-source-archive-zip))))
     (when zipinfo
-      (let ((zipinfo-relative-paths
-             (cl-map 'list (lambda (file) file) (split-string zipinfo "\n"))))
-        zipinfo-relative-paths))))
+      (split-string zipinfo "\n" t))))
 
 (defun codeql--source-archive-zip-browsable-p (zip)
   "Return non-nil if the files in the ZIP archive can be visited directly.
