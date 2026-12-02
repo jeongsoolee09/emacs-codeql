@@ -250,6 +250,8 @@ Select `i` (inherit) on the control panel of a buffer without a query server to 
 
 Restarting a server starts a new one with the same options, used by the same buffers, which keep their query history, and registers their database again.
 
+When a server you didn't stop goes away, e.g. the JVM runs out of memory or the process is killed, the echo area says so: how it ended (exit status or signal), the last line of its stderr and the buffer that holds the rest, and that `codeql-query-server-start` starts a new one. When a query fails, the server's own message is shown as is; without one, the message names the next step, e.g. more memory through `--ram` in `codeql-query-server-default-args` when the evaluator ran out of it, or upgrading the database when its dbscheme doesn't match the query's.
+
 When [consult](https://github.com/minad/consult) is installed the picker uses it, and you can narrow to the current project with `p` or to other projects with `o`. With [embark](https://github.com/oantolin/embark), the candidates offer the actions in `codeql-query-server-map`, with the same keys.
 
 You can find existing databases for a ton of open source projects on [LGTM.com](https://codeql.github.com/docs/codeql-cli/creating-codeql-databases/#obtaining-databases-from-lgtm-com), or you can [create your own](https://codeql.github.com/docs/codeql-cli/creating-codeql-databases/#creating-codeql-databases) using the codeql cli.

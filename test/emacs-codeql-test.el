@@ -3779,5 +3779,56 @@ As strings of their rows, texts and faces."
         (kill-buffer buf))
       (delete-directory dir t))))
 
+(ert-deftest codeql-test-query-server-result-messages ()
+  "Server errors are shown verbatim, and without one, the message says what to do."
+  (let ((shown nil))
+    (cl-letf (((symbol-function 'message)
+               (lambda (fmt &rest args) (push (apply #'format fmt args) shown) (car shown))))
+      (should-not (codeql--query-server2-handle-message '(:resultType 0)))
+      ;; QL quoted in an error can hold format directives
+      (should (equal (codeql--query-server2-handle-message
+                      '(:resultType 2 :message "regexpMatch(\".*%s\") is not a valid regexp"))
+                     "regexpMatch(\".*%s\") is not a valid regexp"))
+      (should (string-match-p "codeql-query-server-default-args"
+                              (codeql--query-server2-handle-message '(:resultType 3))))
+      (should (string-match-p "upgrade the database"
+                              (codeql--query-server2-handle-message '(:resultType 5))))
+      (should (= (length shown) 3)))))
+
+(defun codeql-test--server-connection (command)
+  "A query server connection running COMMAND, and a cell with its exit message."
+  (let* ((said (list nil))
+         (stderr (get-buffer-create "*codeql-test-server stderr*"))
+         (conn (make-instance
+                'jsonrpc-process-connection
+                :name "codeql-test-server"
+                ;; like `codeql--query-server-start'
+                :process (make-process :name "codeql-test-server" :command command
+                                       :coding 'utf-8-emacs-unix
+                                       :connection-type 'pipe :noquery t :stderr stderr)
+                :on-shutdown (lambda (obj)
+                               (setcar said (or (codeql--query-server-exit-message obj) 'quiet))))))
+    (cons conn said)))
+
+(ert-deftest codeql-test-query-server-crash-message ()
+  "A query server that dies says how and why; one that is stopped doesn't."
+  (pcase-let ((`(,conn . ,said)
+               (codeql-test--server-connection
+                '("sh" "-c" "echo 'Starting query server'; echo 'A fatal error occurred: Out of memory' >&2; exit 3"))))
+    (let ((tries 200))
+      (while (and (not (car said)) (> (cl-decf tries) 0))
+        (accept-process-output nil 0.05)))
+    (should (stringp (car said)))
+    (should (string-match-p "exited unexpectedly with status 3" (car said)))
+    (should (string-match-p "A fatal error occurred: Out of memory" (car said)))
+    (should (string-match-p "starts a new one" (car said))))
+  (pcase-let ((`(,conn . ,said) (codeql-test--server-connection '("cat"))))
+    (let ((warnings nil))
+      (cl-letf (((symbol-function 'display-warning)
+                 (lambda (&rest args) (push args warnings))))
+        (codeql--query-server-stop conn))
+      (should (eq (car said) 'quiet))
+      (should-not warnings))))
+
 (provide 'emacs-codeql-test)
 ;;; emacs-codeql-test.el ends here
