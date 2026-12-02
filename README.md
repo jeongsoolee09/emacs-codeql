@@ -266,6 +266,8 @@ The `e` (quick eval) command of `codeql-command-map`, `codeql-query-server-quick
 
 The `p` (quick eval predicate) command, `codeql-query-server-quick-eval-predicate`, quick evaluates the predicate enclosing point, so point can be anywhere in its parameters or body rather than on its name. In a class, the characteristic predicate and member predicates are evaluated the same way. Outside of any predicate, e.g. in the select clause, it runs the whole query instead. With an active region it behaves like `e`.
 
+The query server reads the query from its file, so the query is saved before each run. If you decline saving (when `codeql--run-query-always-save` is nil), a run says it runs the saved query without your edits, and a quick evaluation is refused, since the code at the positions of the buffer may not be the code at those positions in the file.
+
 #### Result rendering
 
 Results are rendered through `org-mode` buffers, which allows you to save results as normal text files and even read them in other editors. This approach also allows you to turn a result buffer into a living audit document, take notes, and do all the things that `org-mode` allows you to do.

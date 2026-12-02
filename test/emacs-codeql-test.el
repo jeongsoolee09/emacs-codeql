@@ -4090,5 +4090,35 @@ As strings of their rows, texts and faces."
                            '(42.0))))
         (delete-file bqrs)))))
 
+(ert-deftest codeql-test-unsaved-query-runs-say-what-runs ()
+  "Without saving, a quick eval is refused and a run says it runs the saved query."
+  (codeql-test--with-query-buffer
+    (setq buffer-file-name (expand-file-name "Unsaved.ql" temporary-file-directory)
+          codeql--query-server 'server
+          codeql--active-database "/dbs/js-db/")
+    (insert "select 1")
+    (set-buffer-modified-p t)
+    (let ((codeql--run-query-always-save nil)
+          (asked 0)
+          ran)
+      (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) (cl-incf asked) nil))
+                ((symbol-function 'save-buffer) (lambda (&rest _) (error "Saved")))
+                ((symbol-function 'codeql--query-server-run-query-from-path)
+                 (lambda (path quick-eval &rest _) (push (list path quick-eval) ran))))
+        (should (string-match-p "\\`Not quick evaluating: the server reads the saved query.*C-x C-s saves it"
+                                (cadr (should-error (codeql-query-server-run-query t)
+                                                    :type 'user-error))))
+        (should-not ran)
+        (should (equal (codeql-test--said (codeql-query-server-run-query))
+                       "Running the saved query: its unsaved edits aren’t part of this run"))
+        (should (equal ran `((,buffer-file-name nil))))
+        (should (= asked 2))
+        ;; asked once, e.g. by a cold run
+        (let ((codeql--run-query-save-asked t))
+          (codeql-query-server-run-query))
+        (should (= asked 2))))
+    (set-buffer-modified-p nil)
+    (setq buffer-file-name nil)))
+
 (provide 'emacs-codeql-test)
 ;;; emacs-codeql-test.el ends here

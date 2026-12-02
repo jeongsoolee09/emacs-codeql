@@ -564,7 +564,12 @@ query server rpc connection.")
 Evaluation requires a synced position in the query file on disk, such that the
 query server can grab the right contents.
 
-This applies to both normal evaluation and quick evaluation.")
+This applies to both normal evaluation and quick evaluation.  When it is
+nil and the query isn't saved, a quick evaluation is refused, and a run
+runs the saved query.")
+
+(defvar codeql--run-query-save-asked nil
+  "Non-nil when the user was already asked to save the query for this run.")
 
 (defvar codeql--query-server-max-ram nil
   "The max amount of RAM to use for query server evaluations.
@@ -9510,10 +9515,18 @@ no region is active, see `codeql--query-target'."
                (string= codeql-query-server "query-server"))
       (user-error "Quick evaluation counts need query-server2"))
     ;; make sure we save the query before running it
-    (when (or codeql--run-query-always-save
-              (and (buffer-modified-p)
-                   (y-or-n-p "Query was not saved prior to evaluation, save now?")))
-      (save-buffer))
+    (cond ((or codeql--run-query-always-save
+               (and (buffer-modified-p)
+                    (not codeql--run-query-save-asked)
+                    (y-or-n-p "Query was not saved prior to evaluation, save now?")))
+           (save-buffer))
+          ;; the server reads the file, where the code at the positions of
+          ;; the buffer may be another
+          ((and (buffer-modified-p) quick-eval)
+           (user-error "Not quick evaluating: the server reads the saved query, and the code there differs from the buffer's; %s saves it"
+                       (substitute-command-keys "\\[save-buffer]")))
+          ((buffer-modified-p)
+           (message "Running the saved query: its unsaved edits aren't part of this run")))
     (codeql--query-server-run-query-from-path query-path quick-eval)))
 
 (defun codeql-database-clear-cache (&optional callback)
@@ -9568,6 +9581,7 @@ another cold run.  The run is marked cold in the hotspots and the x-ray."
          (with-current-buffer buffer
            (let ((codeql--query-run-cold t)
                  (codeql--run-query-always-save nil)
+                 (codeql--run-query-save-asked t)
                  (mark-active nil))
              (codeql-query-server-run-query))))))))
 
