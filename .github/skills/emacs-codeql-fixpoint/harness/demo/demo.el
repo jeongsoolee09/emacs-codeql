@@ -14,16 +14,29 @@
 
 (setq debug-on-error nil)
 
+(defvar demo-said nil
+  "The *Messages* lines of the last stretch `demo-errors' looked at.")
+
 (defun demo-errors ()
-  "The *Messages* lines since the last call that look like problems."
+  "The *Messages* lines since the last call that look like problems.
+All the lines since the last call are kept in `demo-said'."
   (with-current-buffer "*Messages*"
-    (prog1 (cl-remove-if-not
-            (lambda (line)
-              (string-match-p "error\\|Error\\|wrong\\|Wrong\\|invalid\\|Invalid\\|void\\|failed\\|Failed\\|args-out-of-range\\|nil, nil" line))
-            (split-string (buffer-substring-no-properties
-                           (max (point-min) (min demo-messages-mark (point-max))) (point-max))
-                          "\n" t))
-      (setq demo-messages-mark (point-max)))))
+    (let ((lines (split-string (buffer-substring-no-properties
+                                (max (point-min) (min demo-messages-mark (point-max))) (point-max))
+                               "\n" t)))
+      (setq demo-messages-mark (point-max)
+            demo-said lines)
+      (cl-remove-if-not
+       (lambda (line)
+         (string-match-p "error\\|Error\\|wrong\\|Wrong\\|invalid\\|Invalid\\|void\\|failed\\|Failed\\|args-out-of-range\\|nil, nil" line))
+       lines))))
+
+(defun demo-said ()
+  "What the user was told in the echo area during the last step, as `demo-errors' saw it.
+For reading the logs for guesswork: a step that does nothing should say why."
+  (mapcar (lambda (l) (truncate-string-to-width l 160 nil nil "…"))
+          (cl-remove-if (lambda (l) (string-match-p "Using LSP server cmd\\|progressUpdated\\|newer than byte-compiled\\|^Loading \\|^Saving file\\|^Wrote " l))
+                        demo-said)))
 
 (defun demo-show (buffer)
   "Show BUFFER in the selected window like a user would."

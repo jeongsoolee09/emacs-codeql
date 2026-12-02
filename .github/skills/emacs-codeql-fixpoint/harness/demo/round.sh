@@ -7,7 +7,7 @@ wait_for() { # FORM TRIES
   for i in $(seq 1 ${2:-60}); do sleep 3; [ "$($E "$1" 10)" = "t" ] && return 0; done; echo "TIMEOUT waiting for $1"; }
 step() {
   echo "=== $1"; $E "($1)" ${2:-120}
-  echo "--- errors: $($E '(demo-errors)' 15)"
+  echo "--- errors: $($E '(demo-errors)' 15)"; echo "--- said: $($E '(demo-said)' 15)"
   pr=$($E '(demo-prompts)' 15); [ "$pr" != "nil" ] && echo "--- PROMPTS: $pr"
   $E t 10 >/dev/null || { echo "!!! Emacs not responding after $1"; exit 2; }
 }
