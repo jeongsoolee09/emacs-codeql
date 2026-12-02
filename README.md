@@ -1,5 +1,7 @@
 # emacs-codeql
 
+> Keep the guesswork out of CodeQL development. See how your query works right in front of you.
+
 An emacs package for writing and testing [CodeQL](https://codeql.github.com/) queries.
 
 ![screenshot](img/codeql-dot-el.png?raw=true "emacs-codeql")

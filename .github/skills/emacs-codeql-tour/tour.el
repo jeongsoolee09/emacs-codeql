@@ -131,8 +131,8 @@ GAP is the time between keys."
   (delete-other-windows)
   (switch-to-buffer (find-file-noselect (expand-file-name "README.org" tour-dir)))
   (tour-caption "" "emacs-codeql — a guided tour"
-                "Sit back: everything you see is typed into this Emacs, key by key."
-                "The keys being pressed show up on the last line of this caption.")
+                "Keep the guesswork out of CodeQL development. See how your query works right in front of you."
+                "Sit back: everything you see is typed into this Emacs, key by key; the keys show on the last line.")
   (select-frame-set-input-focus (selected-frame)))
 
 (provide 'tour)
