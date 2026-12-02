@@ -1,0 +1,16 @@
+#+title: emacs-codeql — a guided tour
+
+* The playground
+- =src/= :: a small Express app: =server.js=, =routes.js= and =flow.js=
+- =db/= :: its CodeQL database
+- =pack/= :: the queries of the tour
+  - =Injection.ql= :: a path problem: request data reaching a shell command or a file read
+  - =Expressions.ql= :: a table of every expression, about 300 rows
+  - =Functions.ql= :: a small table query, to x-ray
+
+* The acts
+1. Control panel: start a query server, register the database
+2. Path problems: results, the path graph, following the source
+3. Tables: pages, sorting, filtering and choosing columns
+4. Source archive: the CFG and AST graphs
+5. Query X-Ray: Godbolt for CodeQL

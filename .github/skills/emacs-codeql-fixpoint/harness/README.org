@@ -1,0 +1,76 @@
+#+title: CFG navigator playground
+
+This Emacs is your full config plus =overlay.el=, which loads the build of
+the emacs-codeql working tree in =/tmp/live-build= and sets
+=codeql-graph-format= to ="text"=.
+
+After the first steps of =demo/round.sh=, =pack/Scratch.ql= has a query
+server running with the JavaScript database =/tmp/cfg-pg/db= registered, and
+=flow.js= from its source archive is open, next to =*codeql-graph: ast-flow.js*=,
+the AST of =flow.js= as a graph.
+
+* Try it
+1. Switch to =flow.js= and put point inside a function, e.g. in =sign=.
+2. =M-x codeql-view-cfg=.  The graph opens as a text diagram.
+3. In the =*codeql-graph: print-cfg*= buffer:
+   | =n= / =p= (evil: =j= / =k=)       | next node / back the way you came  |
+   | =C-f= / =C-b= (evil: =l= / =h=)   | node beside it on the same row     |
+   | =N= / =P=, =M-n= / =M-p= (evil: =J= / =K=) | next / previous root       |
+   | =RET= or click                    | jump to the selected node's source |
+   | =C-u RET=                         | pick a node by label               |
+   | =f=                               | cycle svg → png → text → dot       |
+   | =g=                               | re-render                          |
+
+   Moving the selection highlights the node's source in the =flow.js= window
+   (=codeql-graph-follow-source=, face =codeql-graph-source-face=).
+   The predecessors and successors of the selected node are buttons
+   below the diagram.
+
+* Functions worth trying
+- =greet= :: straight line.
+- =sign= :: an if/else-if/else diamond joining at =return s=.
+- =sumTo= :: a for loop with =continue=; back edges show as =^ label=.
+- =findIndex= :: a while loop with an early =return= and =&&= short-circuit.
+- =parse= :: switch fallthrough, =throw= and try/catch/finally.
+
+* Opening other files
+From =Scratch.ql=, =C-c C-q f= opens any file of the source archive.
+
+* Control panel and query commands
+- =codeql-transient-binding= (=C-c C-d= by default) in =Scratch.ql= opens the control panel: server and database
+  status on top, then server / database / config settings only.
+- Queries run from =C-c C-q= (=codeql-command-map=): =r= run, =e= quick
+  eval, =p= predicate, =n= count, =c= cancel, =h= history, =R= REPL, ...
+- In a QL buffer without a server or database, =C-c C-q r= says which one is
+  missing instead of opening a menu.
+
+* Restarting
+=/tmp/cfg-pg/start.sh= starts it again (macOS purges =/tmp= after a few days).
+The server name is =ecql-cfg=.
+
+* New graph features (path-graph → ast-graph-sync → graph-search → ast-collapse)
+** Path graphs
+- Open Paths.ql, run it (C-c C-q r); in =* codeql-org-results:Paths.ql *=, put point on a
+  path step and =M-x codeql-results-path-graph=. Steps of all paths of the result are merged.
+** Source → AST graph sync
+- With the AST graph of flow.js visible, move point in flow.js: the innermost node is
+  selected (point never moves).
+** Search
+- =s= or =/= in a graph: type to select the first match, C-s / C-r next / previous,
+  RET ends, C-g returns. Smart case.
+** Collapsing
+- =TAB= (evil: TAB / za) collapses the subtree of the selected node into a =+ [+N]= node,
+  =S-TAB= (evil: zR) expands all. Point in flow.js inside a collapsed function selects it.
+
+* Demo loop (demo/)
+- =demo/all.sh N= runs every scenario script, logging to /tmp/fp/N/. Each script (e.g.
+  =demo/round.sh=) kills the playground Emacs, rebuilds /tmp/live-build from the fork's working
+  tree (=demo/rebuild.sh=), starts fresh, and drives scripted steps (=demo/*.el=) through
+  emacsclient. Unexpected minibuffer prompts are trapped and reported as PROMPTS; a hung Emacs
+  stops the round ("not responding").
+
+* Table operations (results-table-ops)
+Open pack/Table.ql and run it (C-c C-q r): 60635 rows, above the 50000 warning threshold.
+In the results buffer: C-c C-s sort (comma-separate columns, C-u to pick directions),
+C-c C-w filter (C-u to remove conditions), C-c C-v columns, C-c C-k reset.
+Scripted: demo/table.sh starts a fresh playground and runs Table.ql; see demo/table.el helpers.

@@ -809,6 +809,13 @@ emacs -Q --batch -L . -l test/emacs-codeql-test.el -f ert-run-tests-batch-and-ex
 
 The org-ql tests are skipped unless org-ql and its dependencies are on the `load-path` (add them with `-L`). The session, REPL and Org Babel tests are skipped unless the tree-sitter `ql` grammar is installed.
 
+### Live testing with Copilot CLI skills
+
+`.github/skills/` has two [agent skills](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-skills) that GitHub Copilot CLI picks up in this repository. They need the CodeQL CLI and a GUI Emacs, and they are written for macOS.
+
+- `emacs-codeql-fixpoint` runs scripted user sessions in fresh Emacs instances. Each instance has your config plus a build of the working tree. The skill fixes what the sessions surface and repeats until a round is clean. `check.sh` there byte-compiles the package and runs every test file.
+- `emacs-codeql-tour` gives a narrated, self-playing tour of the features, typing real keys into a second Emacs.
+
 ## Known Quirks
 
 ### The very first run of a newly created query file compiles but does not actually run
