@@ -1979,14 +1979,24 @@ Return the path of the dot file, or nil on failure."
           dot-path)))))
 
 (defun codeql--database-archive-zipinfo ()
-  "Return extraction-relative file listing for source archive zip."
+  "Return extraction-relative file listing for source archive zip.
+Signal a `user-error' saying why when it can't be listed."
   (cl-assert (eq major-mode 'ql-tree-sitter-mode) t)
-  (let ((zipinfo (codeql--shell-command-to-string
-                  (format "%s -1 %s"
-                          (executable-find "zipinfo" (file-remote-p default-directory))
-                          codeql--database-source-archive-zip))))
-    (when zipinfo
-      (split-string zipinfo "\n" t))))
+  (let* ((remote (file-remote-p default-directory))
+         (lister (cond ((executable-find "zipinfo" remote)
+                        (list (executable-find "zipinfo" remote) "-1"))
+                       ((executable-find "unzip" remote)
+                        (list (executable-find "unzip" remote) "-Z1"))
+                       (t (user-error "Listing the source archive needs zipinfo or unzip, and neither is on %s"
+                                      (if remote "the remote PATH" "`exec-path'")))))
+         (zipinfo (codeql--shell-command-to-string
+                   (mapconcat #'shell-quote-argument
+                              (append lister (list codeql--database-source-archive-zip))
+                              " "))))
+    (unless zipinfo
+      (user-error "Couldn't list the source archive %s with %s"
+                  codeql--database-source-archive-zip (file-name-nondirectory (car lister))))
+    (split-string zipinfo "\n" t)))
 
 (defun codeql--source-archive-zip-browsable-p (zip)
   "Return non-nil if the files in the ZIP archive can be visited directly.
@@ -1997,32 +2007,45 @@ and GVFS is running, otherwise the archive is extracted instead."
        (ignore-errors (file-directory-p (file-name-as-directory zip)))))
 
 (defun codeql--database-extract-source-archive-zip (trusted-root)
-  "Mount or extract a database source zip archive, ensuring TRUSTED-ROOT."
+  "Mount or extract a database source zip archive, ensuring TRUSTED-ROOT.
+When it can't, say why, since result locations then don't open."
   (cl-assert (eq major-mode 'ql-tree-sitter-mode) t)
   (when codeql-verbose-commands
-    (message "archive-root: %s" (codeql--file-truename codeql--database-source-archive-root))
+    (message "archive-root: %s" (and codeql--database-source-archive-root
+                                     (codeql--file-truename codeql--database-source-archive-root)))
     (message "trusted-root: %s" (codeql--file-truename trusted-root)))
-  (cond
-   ((and (>= emacs-major-version 27) (eq system-type 'gnu/linux)
-         (codeql--source-archive-zip-browsable-p codeql--database-source-archive-zip))
-    ;; >= emacs 27 we can just interact with the zip archive directly :)
-    (setq codeql--database-source-archive-root codeql--database-source-archive-zip))
-   ;; darwin does not support the zip archive via tramp
-   ((not (codeql--file-exists-p (codeql--file-truename codeql--database-source-archive-root)))
-    (when (string-match-p (format "^%s" (regexp-quote (codeql--file-truename trusted-root)))
-                          (codeql--file-truename codeql--database-source-archive-root))
-      (message "Source root verified to exist in trusted path ... extracting.")
-      (cond
-       ((executable-find "unzip" (file-remote-p default-directory))
-        (message "Extracting source archive with unzip.")
-        (when (codeql--shell-command-to-string
-               (format "%s %s -d %s"
-                       (executable-find "unzip" (file-remote-p default-directory))
-                       (codeql--file-truename codeql--database-source-archive-zip)
-                       (codeql--file-truename codeql--database-source-archive-root)))
-          (message "Extracted source archive with unzip.")))
-       (t (error "Could not process source archive.")))))
-   (t (message "Source archive already processed."))))
+  (let ((remote (file-remote-p default-directory)))
+    (cond
+     ((not (and codeql--database-source-archive-root codeql--database-source-archive-zip))
+      (message "The database %s has no source archive: result locations won't open"
+               (file-name-nondirectory (directory-file-name trusted-root))))
+     ((and (>= emacs-major-version 27) (eq system-type 'gnu/linux)
+           (codeql--source-archive-zip-browsable-p codeql--database-source-archive-zip))
+      ;; >= emacs 27 we can just interact with the zip archive directly :)
+      (setq codeql--database-source-archive-root codeql--database-source-archive-zip))
+     ;; darwin does not support the zip archive via tramp
+     ((codeql--file-exists-p (codeql--file-truename codeql--database-source-archive-root))
+      (when codeql-verbose-commands
+        (message "Source archive already processed.")))
+     ((not (string-match-p (format "^%s" (regexp-quote (codeql--file-truename trusted-root)))
+                           (codeql--file-truename codeql--database-source-archive-root)))
+      (message "The source archive isn't extracted, as its root %s is outside the database %s: result locations won't open"
+               codeql--database-source-archive-root trusted-root))
+     ((not (executable-find "unzip" remote))
+      (message "The source archive isn't extracted, as unzip isn't on %s: result locations won't open"
+               (if remote "the remote PATH" "`exec-path'")))
+     (t
+      (message "Extracting the source archive with unzip...")
+      (if (codeql--shell-command-to-string
+           (mapconcat #'shell-quote-argument
+                      (list (executable-find "unzip" remote)
+                            (codeql--file-truename codeql--database-source-archive-zip)
+                            "-d"
+                            (codeql--file-truename codeql--database-source-archive-root))
+                      " "))
+          (message "Extracted the source archive into %s" codeql--database-source-archive-root)
+        (message "Couldn't extract the source archive %s with unzip: result locations won't open"
+                 codeql--database-source-archive-zip))))))
 
 ;;; jsonrpc interactions with the buffer-local query server
 
@@ -3520,6 +3543,13 @@ Signal a user error when no row meets the conditions of :where."
                     :footer footer)
               org-data)))))
 
+(defun codeql--results-query-gone ()
+  "Signal that the query buffer of these results is gone, and what to do."
+  (let ((path (plist-get (plist-get codeql--results-context :provenance) :path)))
+    (user-error "The query buffer of these results was killed: open %s again, and %s reloads them from its history"
+                (if path (abbreviate-file-name path) "the query")
+                (codeql--query-key 'codeql-query-history))))
+
 (defun codeql--raw-results-show-page (page)
   "Render PAGE (0-based) of the paginated results in the current buffer."
   (unless codeql--raw-results-pagination
@@ -3533,7 +3563,7 @@ Signal a user error when no row meets the conditions of :where."
            (or (codeql--raw-results-cache-get page)
                (progn
                  (unless (buffer-live-p query-buffer)
-                   (user-error "The query buffer for these results is no longer live"))
+                   (codeql--results-query-gone))
                  (message "Loading results page %d/%d ..." (1+ page) pages)
                  (with-current-buffer query-buffer
                    (if (codeql--sarif-results-p pagination)
@@ -3629,7 +3659,7 @@ see `codeql--raw-results-pagination'."
     (when (zerop (or (alist-get 'rows result-set) 0))
       (user-error "Result set %s has no rows" result-set-name))
     (unless (buffer-live-p query-buffer)
-      (user-error "The query buffer for these results is no longer live"))
+      (codeql--results-query-gone))
     (let* ((decoded (list (plist-get state :decoded)))
            (setup
             (unwind-protect
@@ -4278,13 +4308,16 @@ POSITION is nil, or a (LINE . COLUMN) cons of 1-based positions in
 SRC-FILENAME for queries that work on what is found there, like the
 printCfg query of `codeql-view-cfg'."
   (cl-assert (eq major-mode 'ql-tree-sitter-mode) t)
-  (cl-assert codeql--active-database t)
+  (unless codeql--active-database
+    (codeql--require-database))
 
   (codeql--await-search-paths)
   (let ((full-path (codeql--find-templated-query language query-name)))
     (unless full-path
-      (error "Did not find templated query %s in search paths" query-name))
-    (message "Resolved templated query %s to %s" query-name full-path)
+      (user-error "No %s query for %s in the search paths: its library pack (codeql/%s-all) isn't installed or found"
+                  query-name (substring (symbol-name language) 1) (substring (symbol-name language) 1)))
+    (when codeql-verbose-commands
+      (message "Resolved templated query %s to %s" query-name full-path))
     ;; rather than caching the library path of a bundled query for the query buffer
     (when (codeql--bundled-templated-query-p full-path)
       (codeql--resolve-query-paths (buffer-file-name)))
@@ -4895,8 +4928,10 @@ See `codeql-highlight-visited-location'."
           ;; we could restore the state for the org-file on find-file
           ;; but that's making the assumption that the active database
           ;; is still related to the query history I suppose?
-          (unless query-buffer
-            (message "No active query buffer for these results, opened from history?"))
+          (unless (buffer-live-p query-buffer)
+            (message "%s"
+                     (substitute-command-keys
+                      "No query buffer for these results (killed, or loaded from history), so \\[codeql-view-ast], CFGs and definitions don't work here")))
           ;; links of buffers without a query buffer, e.g. from history,
           ;; don't detach files from the query buffer they already have
           (when (and database-file-p (buffer-live-p query-buffer))
@@ -6256,6 +6291,11 @@ dot node ids are in preorder, so the innermost node is the last one."
                (< (codeql--ast-item-order left)
                   (codeql--ast-item-order right)))))
 
+(defun codeql--not-a-database-file ()
+  "Signal that this buffer isn't a source archive file of a query's database."
+  (user-error "%s isn't a file of the source archive of a query's database: open one from results, or with %s in the query"
+              (buffer-name) (codeql--query-key 'codeql-database-open-source-archive-file)))
+
 (defun codeql-view-ast (&optional as-graph)
   "Display the AST for the current source archive file.
 
@@ -6275,7 +6315,7 @@ With AS-GRAPH, show it as a graph instead, see `codeql-view-ast-graph'."
               (message "Cooking up AST for %s, please hold." (file-name-nondirectory src-filename))
               (let ((language (intern (format ":%s" codeql--active-database-language))))
                 (codeql--run-templated-query language "printAst" src-filename src-buffer))))
-        (message "Did not recognize this file as being part of an active codeql database.")))))
+        (codeql--not-a-database-file)))))
 
 (defun codeql-view-ast-graph ()
   "Display the AST for the current source archive file as a graph.
@@ -6311,7 +6351,7 @@ as described for `codeql-graph-format'."
           (message "Cooking up CFG for %s, please hold." (file-name-nondirectory src-filename))
           (let ((language (intern (format ":%s" codeql--active-database-language))))
             (codeql--run-templated-query language "printCfg" src-filename src-buffer position))))
-    (message "Did not recognize this file as being part of an active codeql database.")))
+    (codeql--not-a-database-file)))
 
 ;;; Graph viewer
 
@@ -7094,6 +7134,13 @@ labels of the nodes of a row follow the diagram from left to right."
   "Return non-nil when the current graph buffer shows a text diagram."
   (equal codeql--graph-format "text"))
 
+(defun codeql--graph-require-text (what)
+  "Signal a `user-error' saying WHAT needs a text diagram, unless this is one.
+The error names the key that switches the diagram to text."
+  (unless (codeql--graph-text-p)
+    (user-error "%s in text diagrams; %s cycles the format to text"
+                what (substitute-command-keys "\\[codeql-graph-cycle-format]"))))
+
 (defun codeql--graph-select (id &optional trail)
   "Select the node with dot node ID of the text diagram, after TRAIL.
 
@@ -7147,8 +7194,7 @@ A collapsed node is drawn as a `+', its label followed by the number of
 nodes it hides.  These are the nodes that can only be reached through
 it, its subtree in an AST."
   (interactive)
-  (unless (codeql--graph-text-p)
-    (user-error "Nodes are only collapsed in text diagrams"))
+  (codeql--graph-require-text "Nodes are only collapsed")
   (let ((id codeql--graph-selected))
     (if (memq id codeql--graph-collapsed)
         (codeql--graph-recollapse (remq id codeql--graph-collapsed))
@@ -7164,8 +7210,7 @@ it, its subtree in an AST."
 (defun codeql-graph-expand-all ()
   "Expand all the collapsed nodes of a text diagram."
   (interactive)
-  (unless (codeql--graph-text-p)
-    (user-error "Nodes are only collapsed in text diagrams"))
+  (codeql--graph-require-text "Nodes are only collapsed")
   (unless codeql--graph-collapsed
     (user-error "No collapsed nodes"))
   (codeql--graph-recollapse nil))
@@ -7304,7 +7349,7 @@ points of the graph and its separate parts."
   (interactive)
   (if (codeql--graph-text-p)
       (codeql--graph-text-root 1)
-    (user-error "Roots are only selected in text diagrams")))
+    (codeql--graph-require-text "Roots are only selected")))
 
 (defun codeql-graph-previous-root ()
   "Select the previous root node of a text graph diagram.
@@ -7313,7 +7358,7 @@ From a node that isn't a root, this selects the root above it."
   (interactive)
   (if (codeql--graph-text-p)
       (codeql--graph-text-root -1)
-    (user-error "Roots are only selected in text diagrams")))
+    (codeql--graph-require-text "Roots are only selected")))
 
 (defvar codeql--graph-search-history nil
   "The history of `codeql-graph-search'.")
@@ -7393,8 +7438,7 @@ next and previous match, and \\[abort-recursive-edit] goes back to the node sele
 before the search.  With an empty input, search for the next match of
 the last search.  Afterwards, \\<codeql-graph-mode-map>\\[codeql-graph-previous] goes back to that node too."
   (interactive)
-  (unless (codeql--graph-text-p)
-    (user-error "Nodes are only searched in text diagrams"))
+  (codeql--graph-require-text "Nodes are only searched")
   (let* ((graph (current-buffer))
          (start codeql--graph-selected)
          (trail codeql--graph-trail)
@@ -7938,11 +7982,12 @@ org data when everything fits on a single page, nil otherwise."
 PROVENANCE describes the CodeQL code that produced the results, see
 `codeql--query-provenance'.  It defaults to a run of the whole query at
 QUERY-PATH, and is shown in the Query Source section of the results."
-  (message "Loading bqrs from %s (name: %s kind: %s id: %s)"
-           bqrs-path
-           (or query-name "no-meta")
-           (or query-kind "no-meta")
-           (or query-id "no-meta"))
+  (when codeql-verbose-commands
+    (message "Loading bqrs from %s (name: %s kind: %s id: %s)"
+             bqrs-path
+             (or query-name "no-meta")
+             (or query-kind "no-meta")
+             (or query-id "no-meta")))
   (when-let ((bqrs-info (codeql--bqrs-info bqrs-path)))
     (let ((_result-sets (json-pointer-get bqrs-info "/result-sets"))
           (compatible-query-kinds (json-pointer-get bqrs-info "compatible-query-kinds"))
@@ -8036,7 +8081,7 @@ QUERY-PATH, and is shown in the Query Source section of the results."
                                   do (message "Rendering results for run %s" run-id)
                                   collect (or (json-pointer-get run "/results") [])))))
             (if (zerop (length results))
-                (message "No results found.")
+                (message "%s" (codeql--no-results-message query-path provenance db-path))
               (let ((rendered (codeql--render-sarif-results
                                results query-buffer footer
                                (codeql--results-marker query-path)
@@ -8074,7 +8119,7 @@ QUERY-PATH, and is shown in the Query Source section of the results."
                         (codeql--raw-results-setup
                          bqrs-path result-sets result-set-info footer))))
           (if (not setup)
-              (message "No results in bqrs.")
+              (message "%s" (codeql--no-results-message query-path provenance db-path))
             (progn
               (codeql--org-render-raw-query-results
                (cdr setup) query-buffer footer
@@ -9016,6 +9061,26 @@ This names the run in query history, after the time it completed."
     (format "%s (%s)" (file-name-nondirectory query-path)
             (codeql--run-kind-label quick-eval))))
 
+(defun codeql--no-results-message (query-path provenance db-path)
+  "Say that the run of QUERY-PATH with PROVENANCE found nothing in DB-PATH.
+The message names what ran and where, so an empty run isn't mistaken for
+a stale one."
+  (let ((what (if (eq (plist-get provenance :kind) 'quick-eval)
+                  (format "quick eval of %s%s"
+                          (truncate-string-to-width
+                           (replace-regexp-in-string
+                            "[ \t\n]+" " " (string-trim (or (plist-get provenance :source) "")))
+                           40 nil nil "...")
+                          (if query-path
+                              (format " in %s" (file-name-nondirectory query-path))
+                            ""))
+                (if query-path (file-name-nondirectory query-path) "the query"))))
+    (format "No results: %s found nothing in database %s"
+            what
+            (if db-path
+                (file-name-nondirectory (directory-file-name db-path))
+              "?"))))
+
 (defun codeql--query-run-show (outcome)
   "Show the OUTCOME of a query run, see `codeql--query-result-handler'."
   (pcase (plist-get outcome :status)
@@ -9034,7 +9099,9 @@ This names the run in query history, after the time it completed."
         (plist-get outcome :src-buffer)
         (plist-get outcome :provenance))))
     ('empty
-     (message "No query results in %s!" (plist-get outcome :bqrs-path)))
+     (message "%s" (codeql--no-results-message (plist-get outcome :query-path)
+                                               (plist-get outcome :provenance)
+                                               (plist-get outcome :db-path))))
     ('error
      (message "%s" (plist-get outcome :message)))))
 
@@ -9455,6 +9522,7 @@ non-nil when the cache was cleared, nil when it wasn't."
   (interactive)
   (codeql--require-database)
   (let ((buffer (current-buffer))
+        (then (if callback ", so the query didn't run cold" ""))
         (callback (or callback #'ignore)))
     (codeql--jsonrpc-async-request
      (codeql--query-server-current-or-error)
@@ -9474,7 +9542,8 @@ non-nil when the cache was cleared, nil when it wasn't."
        (funcall callback t))
      :error-fn
      (jsonrpc-lambda (&key code message &allow-other-keys)
-       (message "Could not clear the cache: %s %s" code message)
+       (message "Could not clear the cache%s: %s %s"
+                then code message)
        (funcall callback nil))
      :deferred :evaluation/clearCache)))
 
@@ -9595,7 +9664,8 @@ with many results, as their tuples aren't decoded and rendered."
                    nil nil nil
                    provenance)))))))
     ;; XXX: do we want to serialize query history state to disk?
-    (message "No query history available yet in this session.")))
+    (message "No query has run in this buffer yet: %s runs it"
+             (codeql--query-key 'codeql-query-server-run-query))))
 
 ;;; Comparing the results of two query runs
 
@@ -9816,13 +9886,25 @@ nil when the log can't be summarized."
                codeql--completed-query-history)
       (mapcar #'cdr (sort entries (lambda (a b) (time-less-p (car b) (car a))))))))
 
+(defun codeql--no-performance-entries-message (&optional exclude)
+  "Say why the query history has no run with an evaluator log, but EXCLUDE.
+And what to do about it."
+  (cond (exclude
+         "No other run in the history has an evaluator log to compare with: run the query again")
+        ((not codeql-evaluator-log)
+         "No run in the history has an evaluator log: turn on `codeql-evaluator-log', then run the query")
+        ((or (null codeql--completed-query-history)
+             (zerop (hash-table-count codeql--completed-query-history)))
+         (substitute-command-keys
+          "No query has run in this buffer yet: \\[codeql-query-server-run-query] runs it"))
+        (t
+         "No run in the history has an evaluator log; only query-server2 writes them")))
+
 (defun codeql--read-performance-history-entry (prompt &optional exclude)
   "Read a query history key with an evaluator log with PROMPT, other than EXCLUDE."
   (let ((keys (remove exclude (codeql--performance-history-entries))))
     (unless keys
-      (user-error (if exclude
-                      "No other query in the history has an evaluator log"
-                    "No query in the history has an evaluator log, see `codeql-evaluator-log'")))
+      (user-error "%s" (codeql--no-performance-entries-message exclude)))
     (completing-read prompt keys nil t nil nil (car keys))))
 
 (defun codeql--performance-computed-events (events)
@@ -10557,10 +10639,16 @@ ENTRY by default, with the times faster or slower than before.
 Interactively, or without ENTRY, the last run of the query of the buffer,
 or of its x-ray.  See `codeql-hotspots-mode'."
   (interactive)
-  (let* ((src (cond ((and (boundp 'codeql-xray--state) codeql-xray--state)
-                     (codeql-xray-src codeql-xray--state))
-                    (t (current-buffer))))
+  (let* ((xray (and (boundp 'codeql-xray--state) codeql-xray--state))
+         (src (if xray (codeql-xray-src xray) (current-buffer)))
          (entry (or entry
+                    (and xray
+                         (not (codeql--query-runs src))
+                         (not (with-current-buffer src (codeql--performance-history-entries)))
+                         (user-error "No run of %s yet: %s runs it"
+                                     (buffer-name src)
+                                     (substitute-command-keys
+                                      "\\<codeql-xray-mode-map>\\[codeql-xray-run-query]")))
                     (car (codeql--query-runs src))
                     (with-current-buffer src
                       (gethash (codeql--read-performance-history-entry "Hotspots of: ")
@@ -11730,8 +11818,12 @@ The file is associated with the current query buffer, so that e.g.
                (format "%s/%s"
                        codeql--database-source-archive-root
                        relative-file-path))))
+        (unless (codeql--file-exists-p full-file-path)
+          (user-error "%s isn't extracted from the source archive; registering the database again extracts it"
+                      relative-file-path))
         (codeql--database-open-file full-file-path))
-    (message "No active database.")))
+    (user-error "The database %s has no source archive (src.zip), so it has no files to show"
+                (file-name-nondirectory (directory-file-name codeql--active-database)))))
 
 (declare-function xref-matches-in-directory "xref")
 (declare-function xref-show-xrefs "xref")
@@ -11871,6 +11963,15 @@ It is bound to `codeql-command-binding' in QL buffers.")
     (local-set-key (kbd codeql-command-binding) codeql-command-map)))
 
 (add-hook 'ql-tree-sitter-mode-hook #'codeql--install-bindings)
+
+(defun codeql--query-key (command)
+  "Return the keys of COMMAND in QL buffers, as text for a message.
+That is, under `codeql-command-binding', or else M-x COMMAND."
+  (let ((keys (and codeql-command-binding
+                   (where-is-internal command codeql-command-map t))))
+    (if keys
+        (concat codeql-command-binding " " (key-description keys))
+      (format "M-x %s" command))))
 
 ;;; Query x-ray
 
@@ -13977,6 +14078,17 @@ Or else, when SIMILAR, one defining a relation of the same bare name."
       (codeql-xray--render state)
       (jump))))
 
+(defun codeql-xray--not-ready-reason (state)
+  "Say why the x-ray STATE has no compiled relations to go to, or return nil."
+  (cond ((codeql-xray-compiling state)
+         "The query is still compiling; its relations are shown when it's done")
+        ((codeql-xray-error state)
+         (with-current-buffer (codeql-xray-src state)
+           (substitute-command-keys
+            "The last compile of the query failed; fix it and save it (\\[save-buffer]) to compile again")))
+        ((not (codeql-xray-result state))
+         "The query hasn't compiled yet")))
+
 (defun codeql-xray-peek ()
   "Go to the block defining the relation at point.
 
@@ -13987,9 +14099,10 @@ A relation of the libraries is shown below the others, and
                (name (codeql-xray--name-at-point))
                (block (and name (codeql-xray-result state)
                            (codeql-xray--find-block state (codeql-xray--view-kind view) name))))
-    (if block
-        (codeql-xray--show-block state view block)
-      (message "No %s defines %s" (codeql-xray--view-kind view) (or name "anything here")))))
+    (cond (block (codeql-xray--show-block state view block))
+          ((codeql-xray--not-ready-reason state)
+           (message "%s" (codeql-xray--not-ready-reason state)))
+          (t (message "No %s defines %s" (codeql-xray--view-kind view) (or name "anything here"))))))
 
 (defun codeql-xray-visit-definition ()
   "Go to the definition of the query the block at point comes from."
@@ -14099,8 +14212,10 @@ the single layout."
                                                          (codeql-xray-active state)))
                                       (codeql-xray--view-spans other)))))
         (select-window (codeql-xray--window (codeql-xray--view-buf other)))
-        (when target
-          (codeql-xray--goto-row state other (codeql-xray--span-first target)))))))
+        (if target
+            (codeql-xray--goto-row state other (codeql-xray--span-first target))
+          (message "%s" (or (codeql-xray--not-ready-reason state)
+                            (format "No %s code of the relation here" kind))))))))
 
 (defun codeql-xray--jump-block (direction)
   "Go to the next block when DIRECTION is positive, else the previous one.
@@ -14120,8 +14235,9 @@ A closed fold counts as one block."
                    (setq target first))
                   ((and (< direction 0) (< first row))
                    (setq target first)))))
-        (when target
-          (goto-char (codeql-xray--row-pos target (codeql-xray--view-starts view))))))))
+        (if target
+            (goto-char (codeql-xray--row-pos target (codeql-xray--view-starts view)))
+          (message (if (> direction 0) "No block below" "No block above")))))))
 
 (defun codeql-xray--jump-changed (direction)
   "Go to the next block changed since the last compile when DIRECTION is positive.
@@ -14156,7 +14272,12 @@ Else to the previous one."
           (progn
             (push-mark nil t)
             (codeql-xray--goto-row state view target))
-        (message (if rows "No more steps blow up" "No step blows up"))))))
+        (message "%s"
+                 (cond (rows (if (> direction 0) "No more steps blow up below" "No more steps blow up above"))
+                       ((null (codeql-xray--view-hot view))
+                        (codeql-xray--no-counts-reason state view))
+                       (t (format "No step of the last run makes %s times as many tuples as it reads"
+                                  codeql-performance-blowup))))))))
 
 (defun codeql-xray-next-blowup ()
   "Go to the next step making many times as many tuples as its relation reads.
@@ -14170,6 +14291,17 @@ Or makes, in the last run of the query, see `codeql-performance-blowup'."
   (interactive)
   (codeql-xray--jump-blowup -1))
 
+(defun codeql-xray--no-counts-reason (state view)
+  "Say why VIEW of x-ray STATE has no tuple counts of steps to go to."
+  (cond ((null (codeql-xray-costs state))
+         (substitute-command-keys
+          "No counts of the steps: \\<codeql-xray-mode-map>\\[codeql-xray-run-query] runs the query"))
+        ((not (equal (codeql-xray--view-kind view) "RA"))
+         "The steps and their counts are in the RA")
+        (t
+         (substitute-command-keys
+          "No step of the last run counted tuples, as it read them from the cache: \\<codeql-xray-mode-map>\\[codeql-xray-run-query-cold] runs it cold"))))
+
 (defun codeql-xray--jump-hot (direction)
   "Go to the step making the most tuples after the one at point.
 
@@ -14179,14 +14311,8 @@ In DIRECTION, by their number: fewer when it is positive, more else."
            (row (codeql-xray--current-row))
            (at (cl-position row hot :key #'car))
            (i (if at (+ at direction) (if (> direction 0) 0 (1- (length hot))))))
-      (cond ((and (null hot) (null (codeql-xray-costs state)))
-             (message "%s" (substitute-command-keys
-                            "No counts of the steps: \\<codeql-xray-mode-map>\\[codeql-xray-run-query] runs the query")))
-            ((and (null hot) (not (equal (codeql-xray--view-kind view) "RA")))
-             (message "The steps and their counts are in the RA"))
-            ((null hot)
-             (message "%s" (substitute-command-keys
-                            "No step of the last run counted tuples, as it read them from the cache: \\<codeql-xray-mode-map>\\[codeql-xray-run-query-cold] runs it cold")))
+      (cond ((null hot)
+             (message "%s" (codeql-xray--no-counts-reason state view)))
             ((not (< -1 i (length hot)))
              (message (if (> direction 0) "No step makes fewer tuples" "No step makes more tuples")))
             (t
@@ -14316,10 +14442,14 @@ See `codeql-query-server-run-query-cold'."
 Or unpin it."
   (interactive)
   (let ((src (codeql-xray-src (car (codeql-xray--current)))))
-    (if-let* ((last (and (buffer-live-p src) (car (codeql--query-runs src)))))
-        (codeql-performance-pin last)
-      (message "%s" (substitute-command-keys
-                     "No run of the query to pin yet: \\<codeql-xray-mode-map>\\[codeql-xray-run-query] runs it")))))
+    (cond ((not (buffer-live-p src))
+           (message "%s" (substitute-command-keys
+                          "The query of this x-ray was killed, so it has no runs: \\<codeql-xray-mode-map>\\[codeql-xray-quit] closes the x-ray")))
+          ((car (codeql--query-runs src))
+           (codeql-performance-pin (car (codeql--query-runs src))))
+          (t
+           (message "%s" (substitute-command-keys
+                          "No run of the query to pin yet: \\<codeql-xray-mode-map>\\[codeql-xray-run-query] runs it"))))))
 
 (defun codeql-xray-quit ()
   "Close the x-ray."

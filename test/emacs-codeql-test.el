@@ -3881,5 +3881,124 @@ As strings of their rows, texts and faces."
         (should (string-match-p "\\`flow.js is from the database's source archive.*M-\\..*definitions"
                                 (car shown)))))))
 
+;;; Messages say why, and what to do next
+
+(defmacro codeql-test--said (&rest body)
+  "Run BODY and return the text of its last message, or of its user error."
+  `(let ((said nil))
+     (cl-letf (((symbol-function 'message)
+                (lambda (fmt &rest args)
+                  (when fmt (setq said (apply #'format-message fmt args))))))
+       (condition-case err
+           (progn ,@body)
+         (user-error (setq said (error-message-string err)))))
+     said))
+
+(ert-deftest codeql-test-no-results-message-names-the-run ()
+  "An empty run names what ran and on which database."
+  (should (equal (codeql--no-results-message "/w/pack/Flow.ql" '(:kind file) "/dbs/js-db/")
+                 "No results: Flow.ql found nothing in database js-db"))
+  (should (equal (codeql--no-results-message
+                  "/w/pack/Flow.ql" '(:kind quick-eval :source "isSource(\n  n)") "/dbs/js-db")
+                 "No results: quick eval of isSource( n) in Flow.ql found nothing in database js-db"))
+  (should (equal (codeql-test--said
+                  (codeql--query-run-show '(:status empty :query-path "/w/pack/Flow.ql"
+                                            :provenance (:kind file) :db-path "/dbs/js-db"
+                                            :bqrs-path "/tmp/x.bqrs")))
+                 "No results: Flow.ql found nothing in database js-db")))
+
+(ert-deftest codeql-test-graph-text-only-commands-name-the-format-key ()
+  "Commands of text diagrams name the key that switches to one."
+  (with-temp-buffer
+    (codeql-graph-mode)
+    (setq codeql--graph-format "svg")
+    (dolist (command '(codeql-graph-next-root codeql-graph-previous-root
+                       codeql-graph-search codeql-graph-toggle-collapse))
+      (should (string-match-p "in text diagrams; f cycles the format to text"
+                              (codeql-test--said (funcall command)))))))
+
+(ert-deftest codeql-test-xray-jumps-say-why-nothing-happens ()
+  "Jumps of the x-ray that can't move say why, and what to do."
+  (codeql-test--with-xray (state src '("DIL" "RA"))
+    (let ((ra (codeql-test--xray-view state 1)))
+      (codeql-test--xray-goto ra 1)
+      (should (string-match-p "\\`No counts of the steps: .* runs the query\\'"
+                              (codeql-test--said (codeql-xray-next-blowup))))
+      (with-current-buffer ra (goto-char (point-max)))
+      (should (equal (codeql-test--said (codeql-xray-next-block)) "No block below"))
+      (should (string-match-p "\\`No run of Deep.ql yet: .* runs it\\'"
+                              (codeql-test--said (codeql-query-hotspots)))))))
+
+(ert-deftest codeql-test-xray-peek-says-the-query-isnt-compiled ()
+  "Peeking while the query compiles or after it failed says so."
+  (codeql-test--with-xray (state src '("DIL"))
+    (let ((dil (codeql-test--xray-view state 0)))
+      (codeql-test--xray-goto dil 1)
+      (setf (codeql-xray-compiling state) (float-time))
+      (cl-letf (((symbol-function 'codeql-xray--find-block) #'ignore))
+        (should (string-match-p "still compiling" (codeql-test--said (codeql-xray-peek))))
+        (setf (codeql-xray-compiling state) nil
+              (codeql-xray-error state) '("-- Deep.ql doesn't compile"))
+        (should (string-match-p "failed; fix it and save it (C-x C-s)"
+                                (codeql-test--said (codeql-xray-peek))))))))
+
+(ert-deftest codeql-test-performance-without-logs-says-what-to-do ()
+  "Without a run that has an evaluator log, the message names the next step."
+  (with-temp-buffer
+    (setq codeql--completed-query-history nil)
+    (should (string-match-p "No query has run in this buffer yet" (codeql--no-performance-entries-message)))
+    (let ((codeql-evaluator-log nil))
+      (should (string-match-p "turn on `codeql-evaluator-log'" (codeql--no-performance-entries-message))))
+    (should (string-match-p "run the query again" (codeql--no-performance-entries-message "a run")))))
+
+(ert-deftest codeql-test-source-archive-problems-are-reported ()
+  "Listing, extracting and opening source archive files say what went wrong."
+  (codeql-test--with-query-buffer
+    (cl-letf (((symbol-function 'executable-find) #'ignore))
+      (should (string-match-p "needs zipinfo or unzip"
+                              (cadr (should-error (codeql--database-archive-zipinfo) :type 'user-error))))
+      (setq codeql--database-source-archive-root "/nonexistent/db/src")
+      (should (string-match-p "isn.t extracted, as unzip isn.t on"
+                              (codeql-test--said
+                               (codeql--database-extract-source-archive-zip "/nonexistent/db")))))
+    (cl-letf (((symbol-function 'executable-find) (lambda (&rest _) "zipinfo"))
+              ((symbol-function 'codeql--shell-command-to-string) #'ignore))
+      (should (string-match-p "Couldn.t list the source archive"
+                              (cadr (should-error (codeql--database-archive-zipinfo) :type 'user-error)))))
+    (setq codeql--active-database "/dbs/js-db/"
+          codeql--database-source-archive-zip nil)
+    (cl-letf (((symbol-function 'codeql--require-database) #'ignore))
+      (should (string-match-p "js-db has no source archive"
+                              (cadr (should-error (codeql-database-open-source-archive-file)
+                                                  :type 'user-error)))))))
+
+(ert-deftest codeql-test-results-without-query-buffer-say-how-to-reload ()
+  "Results whose query buffer is gone name the query and the history key."
+  (with-temp-buffer
+    (setq codeql--results-context '(:provenance (:kind file :path "/w/pack/Flow.ql")))
+    (let ((codeql-command-binding "C-c C-q"))
+      (should (equal (cadr (should-error (codeql--results-query-gone) :type 'user-error))
+                     "The query buffer of these results was killed: open /w/pack/Flow.ql again, and C-c C-q h reloads them from its history")))))
+
+(ert-deftest codeql-test-viewers-outside-the-source-archive-say-why ()
+  "The AST and CFG viewers outside a source archive file say what they need."
+  (with-temp-buffer
+    (rename-buffer "notes.txt" t)
+    (let ((codeql-command-binding "C-c C-q"))
+      (dolist (command '(codeql-view-ast codeql-view-cfg))
+        (should (string-match-p "notes.txt isn.t a file of the source archive.*C-c C-q f"
+                                (cadr (should-error (funcall command) :type 'user-error))))))))
+
+(ert-deftest codeql-test-missing-templated-query-names-the-pack ()
+  "A templated query that isn't found names the library pack it comes with."
+  (codeql-test--with-query-buffer
+    (setq codeql--active-database "/dbs/js-db/")
+    (cl-letf (((symbol-function 'codeql--await-search-paths) #'ignore)
+              ((symbol-function 'codeql--find-templated-query) #'ignore))
+      (should (string-match-p "No printCfg query for javascript.*codeql/javascript-all"
+                              (cadr (should-error (codeql--run-templated-query
+                                                   :javascript "printCfg" "/src/a.js" nil)
+                                                  :type 'user-error)))))))
+
 (provide 'emacs-codeql-test)
 ;;; emacs-codeql-test.el ends here

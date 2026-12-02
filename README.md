@@ -15,7 +15,7 @@ The motto above is also the direction of the package. Writing a query raises que
 - **Why is this a result?** Alerts, related locations and path steps can be stepped through and opened in the source archive, and path graphs show where paths part and join.
 - **What does CodeQL see in the code?** [AST graphs](#graph-results-and-the-cfg-viewer) follow point in the source, and AST and CFG graphs show the source of the selected node.
 - **What changed?** Saving marks the changed and new blocks of the x-ray, each run is compared with the last, and two runs' results can be compared.
-- **Why didn't that work?** A command says what is missing, like a query server or a database, rather than failing silently, and warns before a result set gets too large to render.
+- **Why didn't that work?** A command says what is missing, like a query server or a database, rather than failing silently, and names the key that fixes it. A run without results names the query, or the quick-evaluated code, and the database; an x-ray jump that can't move says why (no run yet, a cached run, a failed compile); a source archive that can't be listed or extracted says what's missing; results whose query buffer was killed say how to reload them. It also warns before a result set gets too large to render.
 
 New features, and features ported from elsewhere, should remove a guess and show the answer where the user already is.
 
