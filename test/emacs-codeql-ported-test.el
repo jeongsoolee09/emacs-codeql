@@ -1651,6 +1651,16 @@ OUTPUT is called with the arguments when it is a function."
               (should buffer-read-only))
           (kill-buffer archive-file))))))
 
+(ert-deftest codeql-ported-test-database-archive-zipinfo ()
+  "The files of a source archive are offered without an empty entry."
+  (with-temp-buffer
+    (setq major-mode 'ql-tree-sitter-mode)
+    (cl-letf (((symbol-function 'executable-find) (lambda (&rest _) "zipinfo"))
+              ((symbol-function 'codeql--shell-command-to-string)
+               (lambda (_) "src/app.js\nsrc/lib.js\n")))
+      (should (equal (codeql--database-archive-zipinfo)
+                     '("src/app.js" "src/lib.js"))))))
+
 ;;; Doctor
 
 (ert-deftest codeql-ported-test-doctor-line ()
