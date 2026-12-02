@@ -76,6 +76,12 @@ It then drops the **known noise**:
 
 `diff.sh` normalizes timings, clocks, dates, hashes, pids and temp names. What remains between two clean rounds is expected: hotspot rows with equal blowup reorder by timing, and text-property offsets in header lines shift when a timing number changes width. Use `diff.sh` to check that behavior didn't drift silently, e.g. a step that now returns `nil`, or different counts or positions. A finding is either a package bug or a harness bug. Fix harness bugs in `/tmp/cfg-pg` and run `save.sh`.
 
+Read the logs for **guesswork** as well, which `scan.sh` can't catch. The package's direction is "Keep the guesswork out of CodeQL development. See how your query works right in front of you." (README, "Direction"). So these are findings too:
+- a step that does nothing and doesn't say why;
+- a message that doesn't say what to do next;
+- state that the user can't see, e.g. which server or database a buffer uses, or whether a run is stale;
+- an answer that sends the user to a log or a terminal.
+
 ## The loop
 
 1. Make sure the fork's working tree is the code under test, i.e. the right branch is checked out. Run `./all.sh 1`.
