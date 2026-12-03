@@ -3,13 +3,13 @@
 TOUR=${TOUR:-/tmp/tour}
 cd "$TOUR" && . ./lib.sh
 FROM=${1:-1}
-pause() { sleep "${1:-3}"; }
-open_file() { keys "C-x C-f" "C-x C-f  find-file"; typ "$1"; keys "RET"; pause 2; }
-log() { echo "[$(date +%T)] $*"; }
-
 # the control panel key, and the key taking a directory as typed in the minibuffer (vertico or not)
-PANEL=$(E 'codeql-transient-binding' | tr -d '"')
-DIRKEY=$(E '(if (bound-and-true-p vertico-mode) "M-RET" "RET")' | tr -d '"')
+PANEL=$(panel_key)
+DIRKEY=$(dir_key)
+rm -f "$TOUR/issues"
+# the settings changed for the show come back at its end (see `setting' and `mode_off')
+trap restore EXIT
+trap 'exit 130' INT TERM
 
 # the x-ray act edits Functions.ql; start each show from the pristine query
 cp "$TOUR/pristine/Functions.ql" "$TOUR/pack/Functions.ql"
@@ -125,9 +125,9 @@ E '(tour-select "^Expressions.ql$")' >/dev/null
 pause 3
 keys "C-c C-q f" "C-c C-q f  source archive file"; pause 1
 typ "flow.js"; keys "RET"; pause 2
-say "The echo area says what this buffer is: a read-only file of the source archive," \
+echoed "source archive (read-only)" "The echo area says what this buffer is: a read-only file of the source archive," \
     "and the keys that ask the database about it."
-pause 6
+pause 7
 say "M-x codeql-view-cfg shows the control flow graph of the function at point." \
     "JavaScript ships no printCfg query, so emacs-codeql brings its own."
 keys "g g" "g g  top of the file"; keys "/" "/"; typ "function sumTo"; keys "RET"; pause 1
@@ -186,8 +186,8 @@ say "Let's change the query: busy now means more than one call. Saving compiles 
     "and the blocks whose code changed are marked ~ changed."
 # a config saving visited files by itself (auto-save-visited-mode) would save the edits
 # away before they are shown unsaved
-AUTOSAVE=$(E '(and (bound-and-true-p auto-save-visited-mode) (progn (auto-save-visited-mode -1) t))')
-if [ "$AUTOSAVE" = "t" ]; then
+if holds '(bound-and-true-p auto-save-visited-mode)'; then
+  mode_off auto-save-visited-mode
   pause 4
   say "Your config saves visited files every few seconds (auto-save-visited-mode)." \
       "It's off until the end of the show, so unsaved edits stay unsaved."
@@ -214,7 +214,10 @@ pause 7
 say "] h and [ h go through the steps by the tuples they make, the most first." \
     "In the DIL there are none: the echo area says where they are, and how to get there."
 E '(tour-select "Functions.ql/DIL")' >/dev/null
-keys "] h" "] h  in the DIL"; pause 5
+keys "] h" "] h  in the DIL"; pause 1
+echoed "counts are in the RA" "] h and [ h go through the steps by the tuples they make, the most first." \
+    "In the DIL there are none: the echo area says where they are, and how to get there."
+pause 5
 keys "TAB" "TAB  over to the RA"; pause 2
 E '(tour-select "Functions.ql/RA")' >/dev/null
 keys "] h" "] h"; pause 3
@@ -228,8 +231,8 @@ keys "P" "P  run cold"
 pause 3
 waitfor '(string-match-p "cold" (tour-xray-header "RA"))' 90
 E '(tour-select "Functions.ql/RA")' >/dev/null
-say "The echo area named the database whose cache P cleared."
-pause 5
+echoed "^Cleared the evaluation cache" "The echo area names the database whose cache P cleared."
+pause 6
 keys "B" "B  pin as baseline"; pause 4
 keys "p" "p  a warm run, against the baseline"
 pause 3
@@ -244,31 +247,36 @@ if [ "$FROM" -le 6 ]; then
 log "act 6"
 cap "Act 6 of 6" "Saying why" \
   "When something doesn't happen, or goes wrong, emacs-codeql says why, and what to do next."
-[ -z "$AUTOSAVE" ] && AUTOSAVE=$(E '(and (bound-and-true-p auto-save-visited-mode) (progn (auto-save-visited-mode -1) t))')
-E '(tour-select "^Functions.ql$")' >/dev/null
+mode_off auto-save-visited-mode
+ready Functions.ql
 pause 4
 say "Say you'd rather save by hand: runs ask first (codeql--run-query-always-save is nil)." \
     "Edit the query, and don't save it."
-E '(setq codeql--run-query-always-save nil)' >/dev/null
-keys "g g" "g g"; keys "/" "/"; typ "> 1"; keys "RET"
-keys "w" "w"; keys "r 2" "r 2  > 2"; pause 2
+setting codeql--run-query-always-save nil
+keys "g g" "g g"; keys "/" "/"; typ "> [0-9]"; keys "RET"
+keys "w" "w"; keys "r 9" "r 9  > 9"; pause 2
 say "Quick eval reads the saved file at the positions of the buffer, which now differ." \
     "So it refuses, and says how to fix it."
 keys "C-c C-q e" "C-c C-q e  quick eval"; pause 2
-keys "n" "n  don't save"; pause 7
+keys "n" "n  don't save"; pause 1
+echoed "Not quick evaluating" "Quick eval reads the saved file at the positions of the buffer, which now differ." \
+    "So it refuses, and says how to fix it."
+pause 7
 say "A full run goes ahead, and says it runs the saved query, without the edit."
 E '(tour-select "^Functions.ql$")' >/dev/null
 keys "C-c C-q r" "C-c C-q r  run"; pause 2
-keys "n" "n  don't save"; pause 8
+keys "n" "n  don't save"; pause 1
+echoed "^Running the saved query" "A full run goes ahead, and says it runs the saved query, without the edit."
+pause 8
 E '(tour-select "^Functions.ql$")' >/dev/null
 keys "u" "u  undo the edit"; pause 2
-E '(setq codeql--run-query-always-save t)' >/dev/null
 say "And if the query server dies, the echo area says how it ended, its last words" \
     "on stderr and where they are, and what starts a new one."
 pause 4
-E '(signal-process (jsonrpc--process (buffer-local-value (quote codeql--query-server) (get-buffer "Functions.ql"))) 15)' >/dev/null
-waitfor '(null (buffer-local-value (quote codeql--query-server) (get-buffer "Functions.ql")))' 30
-pause 9
+kill_server Functions.ql
+echoed "^Query server .* was killed" "And if the query server dies, the echo area says how it ended, its last words" \
+    "on stderr and where they are, and what starts a new one."
+pause 10
 say "The control panel shows no server and no database. s s starts a server..."
 E '(tour-select "^Functions.ql$")' >/dev/null
 keys "$PANEL" "$PANEL  control panel"; pause 5
@@ -279,10 +287,12 @@ say "...which registers the pack's last database again, and says so."
 pause 5
 keys "$PANEL" "$PANEL  back in business"; pause 5
 keys "C-g" "C-g"; pause 1
-[ "$AUTOSAVE" = "t" ] && E '(auto-save-visited-mode 1)' >/dev/null
+restore
 cap "Fin" "That's the tour" \
   "Control panel, path graphs, table operations, CFG and AST graphs, the x-ray," \
   "and a package that says why. Keep the guesswork out of CodeQL development." \
   "See how your query works right in front of you. Thanks for watching!"
 log "done"
 fi
+if [ -s "$TOUR/issues" ]; then echo "issues:"; sed 's/^/  /' "$TOUR/issues"; exit 1; fi
+echo "no issues"

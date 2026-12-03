@@ -29,6 +29,10 @@ echo "emacs: $EMACS_BIN"
 
 cp "$SKILL"/tour.el "$SKILL"/show.sh "$SKILL"/news.sh "$SKILL"/lib.sh "$SKILL"/start.sh "$TOUR"/
 chmod +x "$TOUR"/*.sh
+rm -rf "$TOUR/news" && cp -rp "$SKILL"/news "$TOUR"/news
+# for news.sh -n: where to write a news file, and the commits to list
+echo "$SKILL" > "$TOUR/skill"
+echo "$FORK" > "$TOUR/fork"
 cp "$SKILL"/playground/README.org "$TOUR"/
 rm -rf "$TOUR/src" "$TOUR/pristine" && cp -rp "$SKILL"/playground/src "$TOUR"/src
 mkdir -p "$TOUR/pack" "$TOUR/pristine"

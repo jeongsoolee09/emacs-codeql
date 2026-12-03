@@ -66,7 +66,8 @@
   t)
 
 (defun tour-echo (regexp &rest lines)
-  "Narrate LINES, then the last message matching REGEXP, as the echo area said it."
+  "Narrate LINES, then the last message matching REGEXP, as the echo area said it.
+Return the message, or nil when there is none."
   (let ((said (with-current-buffer (messages-buffer)
                 (save-excursion
                   (goto-char (point-max))
@@ -81,7 +82,8 @@
                              (insert said)
                              (let ((fill-column 110)) (fill-region (point-min) (point-max)))
                              (mapcar (lambda (l) (concat "   " l))
-                                     (split-string (buffer-string) "\n" t)))))))))
+                                     (split-string (buffer-string) "\n" t)))))))
+    said))
 
 (defun tour--feed ()
   (if-let ((next (pop tour--queue)))
