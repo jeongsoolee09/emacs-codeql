@@ -27,7 +27,7 @@ echo "$EMACS_BIN" > "$TOUR/emacs-bin"
 mkshims "$TOUR/bin" "$EMACS_BIN"
 echo "emacs: $EMACS_BIN"
 
-cp "$SKILL"/tour.el "$SKILL"/show.sh "$SKILL"/lib.sh "$SKILL"/start.sh "$TOUR"/
+cp "$SKILL"/tour.el "$SKILL"/show.sh "$SKILL"/news.sh "$SKILL"/lib.sh "$SKILL"/start.sh "$TOUR"/
 chmod +x "$TOUR"/*.sh
 cp "$SKILL"/playground/README.org "$TOUR"/
 rm -rf "$TOUR/src" "$TOUR/pristine" && cp -rp "$SKILL"/playground/src "$TOUR"/src

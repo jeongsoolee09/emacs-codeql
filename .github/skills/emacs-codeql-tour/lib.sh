@@ -10,6 +10,9 @@ cap() { # act title lines...
   for l in "$@"; do args="$args \"$(q "$l")\""; done
   E "(tour-caption \"$(q "$act")\" \"$(q "$title")\"$args)" >/dev/null; }
 say() { local args=""; for l in "$@"; do args="$args \"$(q "$l")\""; done; E "(tour-say$args)" >/dev/null; }
+echoed() { # regexp lines...: narrate, then the last message matching regexp
+  local re="$1" args=""; shift; for l in "$@"; do args="$args \"$(q "$l")\""; done
+  E "(tour-echo \"$(q "$re")\"$args)" >/dev/null; }
 waitkeys() { for i in $(seq 1 ${1:-120}); do [ "$(E '(if (tour-busy-p) 1 0)' 5)" = "0" ] && return 0; sleep 0.5; done; echo "keys stuck"; }
 keys() { # keys label [gap]
   E "(tour-keys \"$(q "$1")\" ${2:+\"$(q "$2")\"} ${3:-})" >/dev/null; waitkeys; }
