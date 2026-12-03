@@ -605,6 +605,8 @@ In the x-ray columns:
 | `H` | `H` | list the hotspots of the last run, `codeql-query-hotspots` |
 | `q` | `q` | close the x-ray |
 
+The keys the x-ray names in its messages and header lines, like `p runs the query`, are those of the columns' evil state when evil is on, and the plain ones otherwise.
+
 ### Commands
 
 The control panel, a `transient` bound to `codeql-transient-binding` (default `C-c C-d`) in query buffers, shows the query server and active database of the buffer and manages them and other settings:

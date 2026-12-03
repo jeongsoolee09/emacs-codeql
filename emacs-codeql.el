@@ -10648,8 +10648,7 @@ or of its x-ray.  See `codeql-hotspots-mode'."
                          (not (with-current-buffer src (codeql--performance-history-entries)))
                          (user-error "No run of %s yet: %s runs it"
                                      (buffer-name src)
-                                     (substitute-command-keys
-                                      "\\<codeql-xray-mode-map>\\[codeql-xray-run-query]")))
+                                     (codeql-xray--command-key #'codeql-xray-run-query)))
                     (car (codeql--query-runs src))
                     (with-current-buffer src
                       (gethash (codeql--read-performance-history-entry "Hotspots of: ")
@@ -13559,7 +13558,7 @@ of the run, or its entry in the query history, see
        (propertize
         (format "  ·  %s  ·  %s opens"
                 (codeql-xray-def-expr def)
-                (substitute-command-keys "\\<codeql-xray-mode-map>\\[codeql-xray-toggle-fold]"))
+                (codeql-xray--command-key #'codeql-xray-toggle-fold))
         'face face)))))
 
 (defun codeql-xray--diff-face (diff)
@@ -13990,7 +13989,7 @@ Or a failed one with the message ERRORS when OUTPUT isn't JSON."
                                ""))
                      parts))))
       (push (format "%s %s"
-                    (substitute-command-keys "\\<codeql-xray-mode-map>\\[codeql-xray-other]")
+                    (codeql-xray--command-key #'codeql-xray-other)
                     (codeql-xray--other-kind kind))
             parts)
       (string-replace "%" "%%" (string-join (nreverse parts) "  ·  ")))))
@@ -14295,14 +14294,14 @@ Or makes, in the last run of the query, see `codeql-performance-blowup'."
 (defun codeql-xray--no-counts-reason (state view)
   "Say why VIEW of x-ray STATE has no tuple counts of steps to go to."
   (cond ((null (codeql-xray-costs state))
-         (substitute-command-keys
-          "No counts of the steps: \\<codeql-xray-mode-map>\\[codeql-xray-run-query] runs the query"))
+         (format "No counts of the steps: %s runs the query"
+                 (codeql-xray--command-key #'codeql-xray-run-query)))
         ((not (equal (codeql-xray--view-kind view) "RA"))
-         (substitute-command-keys
-          "The steps and their counts are in the RA: \\<codeql-xray-mode-map>\\[codeql-xray-other] goes there"))
+         (format "The steps and their counts are in the RA: %s goes there"
+                 (codeql-xray--command-key #'codeql-xray-other)))
         (t
-         (substitute-command-keys
-          "No step of the last run counted tuples, as it read them from the cache: \\<codeql-xray-mode-map>\\[codeql-xray-run-query-cold] runs it cold"))))
+         (format "No step of the last run counted tuples, as it read them from the cache: %s runs it cold"
+                 (codeql-xray--command-key #'codeql-xray-run-query-cold)))))
 
 (defun codeql-xray--jump-hot (direction)
   "Go to the step making the most tuples after the one at point.
@@ -14445,13 +14444,13 @@ Or unpin it."
   (interactive)
   (let ((src (codeql-xray-src (car (codeql-xray--current)))))
     (cond ((not (buffer-live-p src))
-           (message "%s" (substitute-command-keys
-                          "The query of this x-ray was killed, so it has no runs: \\<codeql-xray-mode-map>\\[codeql-xray-quit] closes the x-ray")))
+           (message "The query of this x-ray was killed, so it has no runs: %s closes the x-ray"
+                         (codeql-xray--command-key #'codeql-xray-quit)))
           ((car (codeql--query-runs src))
            (codeql-performance-pin (car (codeql--query-runs src))))
           (t
-           (message "%s" (substitute-command-keys
-                          "No run of the query to pin yet: \\<codeql-xray-mode-map>\\[codeql-xray-run-query] runs it"))))))
+           (message "No run of the query to pin yet: %s runs it"
+                         (codeql-xray--command-key #'codeql-xray-run-query))))))
 
 (defun codeql-xray-quit ()
   "Close the x-ray."
@@ -14506,6 +14505,28 @@ Or unpin it."
                     "r" #'codeql-xray-recompile
                     "p" #'codeql-xray-run-query
                     "q" #'codeql-xray-quit))
+
+(defun codeql-xray--command-key (command)
+  "Return the key of COMMAND in the x-ray columns, as text for a message.
+With evil, the key in the evil state of the columns, as `p' runs the
+query there rather than `r'.  Else M-x COMMAND."
+  (let* ((state (and (bound-and-true-p evil-mode)
+                     (fboundp 'evil-initial-state)
+                     (evil-initial-state 'codeql-xray-mode
+                                         (bound-and-true-p evil-default-state))))
+         (evil-map (and (memq state '(normal motion))
+                        (fboundp 'evil-get-auxiliary-keymap)
+                        (evil-get-auxiliary-keymap codeql-xray-mode-map state)))
+         (keys (or (and evil-map (where-is-internal command evil-map t))
+                   (let ((keys (where-is-internal command codeql-xray-mode-map t)))
+                     ;; unless evil binds those keys to another command
+                     (and keys
+                          (not (and evil-map
+                                    (let ((other (lookup-key evil-map keys)))
+                                      (and other (not (numberp other))
+                                           (not (eq other command))))))
+                          keys)))))
+    (if keys (key-description keys) (format "M-x %s" command))))
 
 (defconst codeql-xray-font-lock-keywords
   `((,(regexp-opt '("EVALUATE" "NONRECURSIVE" "RECURSIVE" "RELATION" "LAYER" "JOIN"

@@ -4015,5 +4015,33 @@ As strings of their rows, texts and faces."
       (should (equal (codeql-test--said (codeql-database-clear-cache))
                      "Cleared the evaluation cache of /w/db-js/: Purged everything.")))))
 
+(defvar evil-mode)
+(defvar evil-default-state)
+
+(ert-deftest codeql-test-xray-messages-name-the-evil-keys ()
+  "With evil, x-ray messages name the keys of its state, as p runs the query there."
+  (let ((aux (make-sparse-keymap))
+        (state (codeql-xray--create :costs nil))
+        (view (codeql-xray--view-create :kind "RA")))
+    (define-key aux "p" #'codeql-xray-run-query)
+    (define-key aux "r" #'codeql-xray-recompile)
+    (let ((evil-mode nil))
+      (should (string-match-p ": r runs the query\\'" (codeql-xray--no-counts-reason state view))))
+    (cl-letf (((symbol-function 'evil-initial-state) (lambda (_mode &optional default) default))
+              ((symbol-function 'evil-get-auxiliary-keymap) (lambda (_map _state &rest _) aux)))
+      (let ((evil-mode t)
+            (evil-default-state 'normal))
+        (should (string-match-p ": p runs the query\\'" (codeql-xray--no-counts-reason state view)))
+        (should (equal (codeql-xray--command-key #'codeql-xray-run-query) "p"))
+        ;; not bound in evil's map, and its key there is free
+        (should (equal (codeql-xray--command-key #'codeql-xray-quit) "q"))
+        ;; the key of the plain map does something else in evil's
+        (define-key aux "P" #'ignore)
+        (should (equal (codeql-xray--command-key #'codeql-xray-run-query-cold)
+                       "M-x codeql-xray-run-query-cold"))
+        ;; an x-ray in emacs state keeps the plain keys
+        (let ((evil-default-state 'emacs))
+          (should (equal (codeql-xray--command-key #'codeql-xray-run-query) "r")))))))
+
 (provide 'emacs-codeql-test)
 ;;; emacs-codeql-test.el ends here
