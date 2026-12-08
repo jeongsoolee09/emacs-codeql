@@ -526,6 +526,8 @@ Evaluation is synchronous: `C-g` cancels it. `:var` is not supported.
 
 The `codeql:` link handler sets up a buffer-local context for the opened source file that initializes a custom xref backend, such that the normal emacs `xref-find-definitions` and `xref-find-references` functions (commonly bound to `M-.` and `M-,`) operate as you would expect them to.
 
+Opening such a file says so in the echo area, with the keys that ask the database: `M-.` and `M-?` for definitions and references, and `M->` for the file's AST.
+
 Note: definitions and references are resolved by running templated queries the first time they are looked up in a given archive file during the current session, so the first `M-.` or `M-?` in a file may take a few seconds (at most `codeql-xref-timeout` seconds, default: 120). After that, they are pulled from cache and are available instantly. Set `codeql-xref-resolve-on-visit` to `t` to instead resolve both in the background as soon as an archive file is opened from a result buffer.
 
 There occurs a somewhat awkward situation when you follow a transitive xref, i.e. one that is not directly in a child buffer of a org link follow. At that point `emacs-codeql` doesn't know yet that this file was opened in a codeql source browsing context and that it still needs its references and definitions resolved. To deal with this, you can can `M-x RET codeql-xref-backend RET` as this will initialize the buffer with the required xref bindings.
@@ -760,6 +762,14 @@ A CLI server is started on demand for each CLI and project root, both locally an
 (setq codeql-use-cli-server nil)
 ```
 
+
+### Debugging traces
+
+The echo area keeps to what you act on. To also see the commands that are run, the ids of query server requests and the roots of source archives, turn on `codeql-verbose-commands`:
+
+```elisp
+(setq codeql-verbose-commands t)
+```
 
 ### Custom tree-sitter artifacts
 
