@@ -4120,5 +4120,146 @@ As strings of their rows, texts and faces."
     (set-buffer-modified-p nil)
     (setq buffer-file-name nil)))
 
+;;; Graph annotations and windows
+
+(defconst codeql-test--diamond-dot
+  (concat "digraph {\n  compound=true;\n"
+          "  0[\"label\"=\"if (x)\"; ];\n  1[\"label\"=\"then\"; ];\n"
+          "  2[\"label\"=\"else, with a label much longer than the sixty columns a lane of the diagram shows\"; ];\n"
+          "  3[\"label\"=\"join\"; ];\n"
+          "  0 -> 1[\"label\"=\"true\"; ];\n  0 -> 2[\"label\"=\"false\"; ];\n"
+          "  1 -> 3[];\n  2 -> 3[];\n}\n")
+  "A dot file of an if statement, with a long label.")
+
+(defmacro codeql-test--with-diamond-graph (&rest body)
+  "Run BODY in the text diagram of `codeql-test--diamond-dot', with GRAPH-BUFFER."
+  (declare (indent 0) (debug t))
+  `(let* ((dir (make-temp-file "codeql-test-graph" t))
+          (dot (expand-file-name "g.dot" dir))
+          (codeql-graph-format "text")
+          (codeql-graph-follow-source nil))
+     (with-temp-file dot (insert codeql-test--diamond-dot))
+     (unwind-protect
+         (save-window-excursion
+           (codeql--show-graph dot)
+           (let ((graph-buffer (get-buffer "*codeql-graph: g*")))
+             (with-current-buffer graph-buffer
+               ,@body)))
+       (when (get-buffer "*codeql-graph: g*")
+         (kill-buffer "*codeql-graph: g*"))
+       (delete-directory dir t))))
+
+(ert-deftest codeql-test-graph-drawn-hook-keeps-annotations ()
+  "Annotations made in `codeql-graph-drawn-hook' survive redrawing."
+  (let* ((drawn 0)
+         (codeql-graph-drawn-hook
+          (list (lambda ()
+                  (cl-incf drawn)
+                  ;; mark the label of the join node
+                  (let ((pos (text-property-any (point-min) (point-max) 'codeql-graph-node 3)))
+                    (while (and pos (not (equal (codeql-graph-node-label
+                                                 (codeql-graph-node-at pos))
+                                                "join"))
+                                (setq pos (next-single-property-change pos 'codeql-graph-node))))
+                    (overlay-put (make-overlay pos (1+ pos)) 'codeql-test-mark t))))))
+    (codeql-test--with-diamond-graph
+      (cl-flet ((marks () (seq-filter (lambda (ov) (and (overlay-get ov 'codeql-test-mark)
+                                                        (< (overlay-start ov) (overlay-end ov))))
+                                      (overlays-in (point-min) (point-max)))))
+        (should (= drawn 1))
+        (should (= (length (marks)) 1))
+        (codeql-graph-next)
+        (should (= drawn 2))
+        (should (= (length (marks)) 1))))))
+
+(ert-deftest codeql-test-graph-header-shows-the-node-at-point ()
+  "The header line has the full label of the node at point, selected or not."
+  (codeql-test--with-diamond-graph
+    (should (string-prefix-p " if (x)" (codeql--graph-header-line)))
+    ;; the long label is cut short in the diagram
+    (goto-char (point-min))
+    (search-forward "else, with")
+    (should-not (search-forward "sixty columns a lane of the diagram shows" (line-end-position) t))
+    (should (equal (substring-no-properties (codeql--graph-header-line))
+                   (concat " at point: else, with a label much longer than the sixty"
+                           " columns a lane of the diagram shows")))
+    ;; in the description below the diagram, the selected node again
+    (goto-char (point-max))
+    (should (string-prefix-p " if (x)" (codeql--graph-header-line)))))
+
+(ert-deftest codeql-test-graph-reuses-windows ()
+  "With `codeql-reuse-windows', a graph takes the least recently used window."
+  (let ((chat (get-buffer-create " *codeql-test-chat*"))
+        (other (get-buffer-create " *codeql-test-other*")))
+    (unwind-protect
+        (save-window-excursion
+          (delete-other-windows)
+          (let* ((query-win (selected-window))
+                 (chat-win (split-window-right))
+                 (other-win (split-window chat-win nil 'below))
+                 (codeql-reuse-windows t)
+                 ;; as in a large frame, where windows can be split
+                 (split-width-threshold 1)
+                 (split-height-threshold 1)
+                 (window-min-width 1)
+                 (window-min-height 1))
+            (set-window-buffer chat-win chat)
+            (set-window-buffer other-win other)
+            (select-window other-win)
+            (select-window chat-win)
+            (select-window query-win)
+            (codeql-test--with-diamond-graph
+              (should (= (length (window-list)) 3))
+              (should (eq (window-buffer other-win) graph-buffer))
+              (should (eq (window-buffer chat-win) chat)))))
+      (kill-buffer chat)
+      (kill-buffer other))))
+
+(ert-deftest codeql-test-xray-reuses-windows ()
+  "With `codeql-reuse-windows', the x-ray takes windows, and gives them back."
+  (let ((chat (get-buffer-create " *codeql-test-chat*"))
+        (other (get-buffer-create " *codeql-test-other*"))
+        (src (generate-new-buffer "Reuse.ql")))
+    (unwind-protect
+        (save-window-excursion
+          (delete-other-windows)
+          (let* ((query-win (selected-window))
+                 (chat-win (split-window-right))
+                 (other-win (split-window chat-win nil 'below))
+                 (codeql-reuse-windows t)
+                 (codeql-xray-layout 'columns))
+            (set-window-buffer query-win src)
+            (set-window-buffer chat-win chat)
+            (set-window-buffer other-win other)
+            (with-current-buffer chat
+              (insert (make-string 300 ?x))
+              (set-window-point chat-win 120))
+            (select-window other-win)
+            (select-window chat-win)
+            (select-window query-win)
+            (with-current-buffer src
+              (setq buffer-file-name (expand-file-name "Reuse.ql" temporary-file-directory)
+                    codeql--cli-buffer-local "codeql")
+              (insert "select 1")
+              (set-buffer-modified-p nil)
+              (cl-letf (((symbol-function 'codeql-xray--compile) #'ignore))
+                (codeql-xray)
+                (should (= (length (window-list)) 3))
+                (should (eq (window-buffer query-win) src))
+                (should (string-suffix-p "/DIL*" (buffer-name (window-buffer other-win))))
+                (should (string-suffix-p "/RA*" (buffer-name (window-buffer chat-win))))
+                (codeql-xray)
+                (should (= (length (window-list)) 3))
+                (should (eq (window-buffer other-win) other))
+                (should (eq (window-buffer chat-win) chat))
+                (should (= (window-point chat-win) 120))
+                (should-not (window-dedicated-p chat-win))))))
+      (with-current-buffer src
+        (set-buffer-modified-p nil)
+        (setq buffer-file-name nil))
+      (kill-buffer src)
+      (kill-buffer chat)
+      (kill-buffer other))))
+
 (provide 'emacs-codeql-test)
 ;;; emacs-codeql-test.el ends here

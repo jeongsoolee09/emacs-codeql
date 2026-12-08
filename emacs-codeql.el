@@ -449,6 +449,21 @@ this is nil, the dot file itself is shown.
                  (const :tag "Show the dot file" nil))
   :group 'emacs-codeql)
 
+(defcustom codeql-reuse-windows nil
+  "Whether graphs and the x-ray show up in windows that already exist.
+
+When nil, a graph is shown in another window, splitting the frame when
+it has one window, and `codeql-xray' splits the window of the query for
+each of its dumps.  When non-nil, they take the windows least recently
+used instead, other than the query's, and only split windows when the
+frame has too few: a layout of windows set up beforehand stays as it is.
+Closing the x-ray then shows again what its windows showed before.
+
+Graph buffers, named \"*codeql-graph: NAME*\", are shown with
+`display-buffer', so `display-buffer-alist' can also place them."
+  :type 'boolean
+  :group 'emacs-codeql)
+
 (defcustom codeql-graph-follow-source t
   "Whether the source of the selected node of a text graph diagram is shown.
 
@@ -6562,7 +6577,23 @@ resolution than the 96 dpi pixels of its image maps."
   (when note
     (insert (propertize (concat note "\n\n") 'face 'shadow)))
   (insert-file-contents dot-path)
-  (goto-char (point-min)))
+  (goto-char (point-min))
+  (codeql--graph-drawn))
+
+(defvar codeql-graph-drawn-hook nil
+  "Hook run in a `codeql-graph-mode' buffer each time its graph is drawn.
+
+A text diagram is drawn again whenever its selection moves, which
+removes the overlays of the earlier drawing, so functions that annotate
+the diagram, e.g. with overlays, belong here.  In a text diagram, the
+dot node id of the node shown at a position is its `codeql-graph-node'
+text property, see `codeql-graph-node-at' and `codeql-graph-node-label'.")
+
+(defun codeql--graph-drawn ()
+  "Run `codeql-graph-drawn-hook', with the drawing left as it is."
+  (save-excursion
+    (with-demoted-errors "Error in codeql-graph-drawn-hook: %S"
+      (run-hooks 'codeql-graph-drawn-hook))))
 
 (defvar codeql-graph-image-map)
 
@@ -6582,7 +6613,8 @@ resolution than the 96 dpi pixels of its image maps."
       (setq data (codeql--svg-size-to-pixels data)))
     (insert-image (create-image data type t :map map) "graph")
     (put-text-property (point-min) (point-max) 'keymap codeql-graph-image-map)
-    (goto-char (point-min))))
+    (goto-char (point-min))
+    (codeql--graph-drawn)))
 
 ;; text diagrams of graphs, drawn like those of `undo-tree-visualize':
 ;; the nodes are drawn as `o' in their lanes, in rows by the length of
@@ -7126,14 +7158,33 @@ labels of the nodes of a row follow the diagram from left to right."
     (codeql--graph-text-details)
     (goto-char (or target (point-min)))
     (dolist (window (get-buffer-window-list (current-buffer) nil t))
-      (set-window-point window (point)))))
+      (set-window-point window (point)))
+    (codeql--graph-drawn)))
 
 (defun codeql--graph-header-line ()
-  "Return the header line of a text graph diagram, the selected node."
-  (when codeql--graph-selected
-    (concat " " (codeql--graph-text-label codeql--graph-selected)
-            (when-let ((location (codeql--graph-text-location codeql--graph-selected)))
-              (propertize (concat "  " location) 'face 'shadow)))))
+  "Return the header line of a text graph diagram.
+
+It is the full label and location of the node at point, which is the
+selected node unless point was moved off it, e.g. with the mouse."
+  (let ((id (or (codeql-graph-node-at (point)) codeql--graph-selected)))
+    (when id
+      (concat " "
+              (if (eql id codeql--graph-selected) ""
+                (propertize "at point: " 'face 'shadow))
+              (codeql--graph-text-label id)
+              (when-let ((location (codeql--graph-text-location id)))
+                (propertize (concat "  " location) 'face 'shadow))))))
+
+(defun codeql-graph-node-at (pos)
+  "Return the dot node id of the node shown at POS of a text diagram, or nil."
+  (and (derived-mode-p 'codeql-graph-mode)
+       (codeql--graph-text-p)
+       codeql--graph-text
+       (get-text-property pos 'codeql-graph-node)))
+
+(defun codeql-graph-node-label (id)
+  "Return the full label of the node with dot node ID of a text diagram."
+  (codeql--graph-text-label id))
 
 (defun codeql--graph-text-p ()
   "Return non-nil when the current graph buffer shows a text diagram."
@@ -7762,8 +7813,15 @@ POSITION, a (FILE LINE . COLUMN) list, is selected, see
             codeql--graph-compact compact
             codeql--org-query-buffer query-buffer)
       (codeql--graph-render)
-      (switch-to-buffer-other-window (current-buffer))
+      (if codeql-reuse-windows
+          (pop-to-buffer (current-buffer) (codeql--reuse-window-action))
+        (switch-to-buffer-other-window (current-buffer)))
       (codeql--graph-follow))))
+
+(defun codeql--reuse-window-action ()
+  "Return the `display-buffer' action of `codeql-reuse-windows'."
+  '((display-buffer-reuse-window display-buffer-use-some-window)
+    (inhibit-same-window . t)))
 
 (defun codeql--graph-node-at-position (nodes position)
   "Return the dot node id of the innermost of NODES at POSITION, or nil.
@@ -14650,8 +14708,7 @@ And follow the relation of the block at point across the views."
   (when-let* ((state codeql-xray--state)
               (view codeql-xray--this-view))
     (dolist (win (get-buffer-window-list (current-buffer) nil t))
-      (unless (one-window-p t (window-frame win))
-        (delete-window win)))
+      (codeql-xray--release-window win))
     (setf (codeql-xray-views state) (delq view (codeql-xray-views state)))
     (cond ((null (codeql-xray-views state))
            (codeql-xray--teardown state))
@@ -14682,6 +14739,36 @@ And follow the relation of the block at point across the views."
           (remove-hook 'kill-buffer-hook #'codeql-xray--source-killed t)
           (setq codeql-xray--state nil))))))
 
+(defun codeql-xray--reusable-windows (src-window)
+  "Return the windows the x-ray of SRC-WINDOW may take, least recently used first.
+
+See `codeql-reuse-windows'."
+  (sort (seq-remove (lambda (w) (or (eq w src-window)
+                                    (window-dedicated-p w)
+                                    (window-minibuffer-p w)))
+                    (window-list (window-frame src-window) 'nomini))
+        (lambda (a b) (< (window-use-time a) (window-use-time b)))))
+
+(defun codeql-xray--release-window (win)
+  "Give back WIN, which showed a dump of an x-ray.
+
+A window the x-ray took, see `codeql-reuse-windows', shows again what it
+showed before; one it made is deleted, unless it is the last one."
+  (pcase (window-parameter win 'codeql-xray-previous)
+    (`(,buffer ,start ,point ,dedicated)
+     (set-window-parameter win 'codeql-xray-previous nil)
+     (set-window-dedicated-p win nil)
+     (if (buffer-live-p buffer)
+         (progn
+           (set-window-buffer win buffer)
+           (set-window-start win start t)
+           (set-window-point win point)
+           (set-window-dedicated-p win dedicated))
+       (switch-to-prev-buffer win 'bury)))
+    (_
+     (unless (one-window-p t (window-frame win))
+       (delete-window win)))))
+
 (defun codeql-xray-close (state)
   "Close the x-ray STATE and its views.
 
@@ -14698,8 +14785,7 @@ query is shown in the window left selected."
       (let ((buf (codeql-xray--view-buf view)))
         (when (buffer-live-p buf)
           (dolist (win (get-buffer-window-list buf nil t))
-            (unless (one-window-p t (window-frame win))
-              (delete-window win)))
+            (codeql-xray--release-window win))
           (with-current-buffer buf
             (setq codeql-xray--state nil))
           (kill-buffer buf))))
@@ -14771,14 +14857,22 @@ See `codeql-xray-layout' and `codeql-xray-mode'."
                     (list first (codeql-xray--other-kind first))))
            (state (codeql-xray-attach (current-buffer) kinds))
            (win (selected-window))
-           (w win))
+           (w win)
+           (reusable (and codeql-reuse-windows (codeql-xray--reusable-windows win))))
       (dolist (view (codeql-xray-views state))
-        (setq w (split-window w nil 'right))
+        (if reusable
+            (progn
+              (setq w (pop reusable))
+              (set-window-parameter w 'codeql-xray-previous
+                                    (list (window-buffer w) (window-start w) (window-point w)
+                                          (window-dedicated-p w))))
+          (setq w (split-window w nil 'right)))
         (set-window-buffer w (codeql-xray--view-buf view))
         ;; weakly, so the results of running the query don't cover a dump
         (set-window-dedicated-p w 'codeql-xray))
       ;; the query and its views side by side, as wide as each other
-      (balance-windows (window-parent win))
+      (unless codeql-reuse-windows
+        (balance-windows (window-parent win)))
       (select-window win)
       (codeql-xray--remap state)
       (codeql-xray--render state)
