@@ -4122,3 +4122,51 @@ As strings of their rows, texts and faces."
 
 (provide 'emacs-codeql-test)
 ;;; emacs-codeql-test.el ends here
+
+(defun codeql-test--header-line (buffer)
+  "Return the header line of BUFFER, as far as its strings and :eval forms go.
+`format-mode-line' gives \"\" in batch mode."
+  (with-current-buffer buffer
+    (let ((walk nil))
+      (setq walk (lambda (format)
+                   (pcase format
+                     ((pred stringp) format)
+                     (`(:eval ,form) (funcall walk (eval form t)))
+                     ((pred consp) (mapconcat walk format ""))
+                     (_ ""))))
+      (funcall walk header-line-format))))
+
+(ert-deftest codeql-test-rerun-results-replace-the-earlier-buffer ()
+  "Results of a rerun take the window of the earlier ones, which say so."
+  (codeql-test--with-query-buffer
+    (delete-other-windows)
+    (switch-to-buffer query-buffer)
+    (let* ((first (codeql-test--render-sarif '(:kind file :path "/q/Test.ql")))
+           (window (get-buffer-window first)))
+      (should window)
+      ;; a third window, used before the results were looked at
+      (let ((scratch (split-window (get-buffer-window query-buffer) nil 'below)))
+        (set-window-buffer scratch (get-buffer-create "*scratch*"))
+        (select-window scratch)
+        (select-window window)
+        ;; the user moves back to the query, the earlier results stay in view
+        (select-window (get-buffer-window query-buffer)))
+      (let ((second (codeql-test--render-sarif '(:kind file :path "/q/Test.ql"))))
+        (should-not (eq first second))
+        (should (eq (window-buffer window) second))
+        (should-not (get-buffer-window first))
+        (with-current-buffer first
+          (should (string-match-p
+                   (format "Not the latest: %s has the results of this query since"
+                           (regexp-quote (buffer-name second)))
+                   (codeql-test--header-line first))))
+        (should-not (string-match-p "Not the latest"
+                                    (codeql-test--header-line second))))
+      ;; results of another query buffer are left alone
+      (let ((other (with-temp-buffer
+                     (setq major-mode 'ql-tree-sitter-mode
+                           codeql--database-source-archive-zip "src.zip"
+                           codeql--database-source-archive-root codeql-test--src-root
+                           codeql--database-source-location-prefix "/src")
+                     (codeql-test--render-sarif '(:kind file :path "/q/Test.ql")))))
+        (should-not (string-match-p "Not the latest" (codeql-test--header-line other)))))))

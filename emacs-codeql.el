@@ -2976,15 +2976,61 @@ parent `org-mode-map' still applies, and `org-mode-hook' still runs.
 ;; the results of query history are saved as BQRS-PATH.org
 (add-to-list 'auto-mode-alist '("\\.bqrs\\.org\\'" . codeql-results-mode))
 
+;;; Results buffers of the same query
+
+(defun codeql--results-new-buffer (marker)
+  "Return a new results buffer named after MARKER."
+  (generate-new-buffer (format "* codeql-org-results:%s *" (or marker ""))))
+
+(defun codeql--results-earlier-buffers (buffer)
+  "Return the other live results buffers named and made like BUFFER.
+They show results of the same query buffer, under the same marker."
+  (let ((base (replace-regexp-in-string "<[0-9]+>\\'" "" (buffer-name buffer)))
+        (query-buffer (buffer-local-value 'codeql--org-query-buffer buffer)))
+    (seq-filter (lambda (other)
+                  (and (not (eq other buffer))
+                       (equal (replace-regexp-in-string "<[0-9]+>\\'" "" (buffer-name other)) base)
+                       (eq (buffer-local-value 'major-mode other) 'codeql-results-mode)
+                       (eq (buffer-local-value 'codeql--org-query-buffer other) query-buffer)))
+                (buffer-list))))
+
+(defvar-local codeql--results-superseded-by nil
+  "The results buffer that replaced this one, and when, as (BUFFER . TIME).")
+
+(defun codeql--results-superseded-header ()
+  "Return the header line note of a results buffer that was replaced."
+  (when codeql--results-superseded-by
+    (propertize
+     (format " Not the latest: %s has the results of this query since %s  "
+             (let ((buffer (car codeql--results-superseded-by)))
+               (if (buffer-live-p buffer) (buffer-name buffer) "a buffer since killed"))
+             (format-time-string "%T" (cdr codeql--results-superseded-by)))
+     'face 'warning)))
+
+(defun codeql--results-show (buffer)
+  "Show the new results BUFFER, in place of the earlier results it replaces.
+Earlier buffers of the same results say in their header line that BUFFER
+replaced them, and a window showing one shows BUFFER instead."
+  (let* ((earlier (codeql--results-earlier-buffers buffer))
+         (window (seq-some (lambda (other) (get-buffer-window other)) earlier)))
+    (dolist (other earlier)
+      (with-current-buffer other
+        (unless codeql--results-superseded-by
+          (setq-local header-line-format
+                      (list '(:eval (codeql--results-superseded-header))
+                            (or header-line-format ""))))
+        (setq codeql--results-superseded-by (cons buffer (current-time)))))
+    (if window
+        (progn (select-window window) (switch-to-buffer buffer))
+      (switch-to-buffer-other-window buffer))))
+
 (defun codeql--org-render-sarif-results (org-data query-buffer &optional footer marker context)
   "Render ORG-DATA including an optional FOOTER.
 
 CONTEXT describes where the results came from, see
 `codeql--results-context'."
   ;; sarif results are org trees
-  (let ((buffer
-         (generate-new-buffer
-          (format "* codeql-org-results:%s *" (if marker marker "")))))
+  (let ((buffer (codeql--results-new-buffer marker)))
     (with-current-buffer buffer
       (codeql-results-mode)
       (setq codeql--results-context context)
@@ -2994,7 +3040,7 @@ CONTEXT describes where the results came from, see
       (when codeql-results-diagnostics
         (codeql-results-diagnostics-mode 1))
       (save-excursion
-        (switch-to-buffer-other-window buffer))
+        (codeql--results-show buffer))
       (buffer-string))))
 
 (defvar-local codeql--raw-results-pagination nil
@@ -3064,9 +3110,7 @@ PAGINATION is an optional plist describing a paginated result set, see
 `codeql--raw-results-pagination'.  CONTEXT describes where the results
 came from, see `codeql--results-context'."
   ;; raw results are org tables or headings
-  (let ((buffer
-         (generate-new-buffer
-          (format "* codeql-org-results:%s *" (if marker marker "")))))
+  (let ((buffer (codeql--results-new-buffer marker)))
     (with-current-buffer buffer
       (codeql-results-mode)
       (setq codeql--results-context context)
@@ -3082,7 +3126,7 @@ came from, see `codeql--results-context'."
       (when codeql-results-diagnostics
         (codeql-results-diagnostics-mode 1))
       (save-excursion
-        (switch-to-buffer-other-window buffer))
+        (codeql--results-show buffer))
       (buffer-string))))
 
 ;;; Pagination of raw results
