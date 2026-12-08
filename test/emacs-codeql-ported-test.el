@@ -1654,12 +1654,15 @@ OUTPUT is called with the arguments when it is a function."
 (ert-deftest codeql-ported-test-database-archive-zipinfo ()
   "The files of a source archive are offered without an empty entry."
   (with-temp-buffer
-    (setq major-mode 'ql-tree-sitter-mode)
-    (cl-letf (((symbol-function 'executable-find) (lambda (&rest _) "zipinfo"))
-              ((symbol-function 'codeql--shell-command-to-string)
-               (lambda (_) "src/app.js\nsrc/lib.js\n")))
-      (should (equal (codeql--database-archive-zipinfo)
-                     '("src/app.js" "src/lib.js"))))))
+    (setq major-mode 'ql-tree-sitter-mode
+          codeql--database-source-archive-zip "/dbs/js db/src.zip")
+    (let (command)
+      (cl-letf (((symbol-function 'executable-find) (lambda (&rest _) "zipinfo"))
+                ((symbol-function 'codeql--shell-command-to-string)
+                 (lambda (cmd) (setq command cmd) "src/app.js\nsrc/lib.js\n")))
+        (should (equal (codeql--database-archive-zipinfo)
+                       '("src/app.js" "src/lib.js")))
+        (should (equal command "zipinfo -1 /dbs/js\\ db/src.zip"))))))
 
 ;;; Doctor
 
