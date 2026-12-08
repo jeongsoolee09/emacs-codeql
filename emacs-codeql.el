@@ -2836,12 +2836,14 @@ See `codeql--results-context'."
          (session (eq kind 'session))
          (quick-eval (eq kind 'quick-eval))
          (sarif (memq kind '(sarif mrva)))
-         (mrva (eq kind 'mrva)))
+         (mrva (eq kind 'mrva))
+         (exploration (eq kind 'partial-flow)))
     (concat
      "* Query Source\n"
      (codeql--org-property-drawer
       `(("CODEQL_KIND" . "query-source")
         ("CODEQL_EVALUATION" . ,(cond (session "session")
+                                      (exploration "partial-flow")
                                       (mrva "variant-analysis")
                                       (sarif "sarif")
                                       ((not quick-eval) "query")
@@ -2882,6 +2884,38 @@ See `codeql--results-context'."
                                                 line (or column 1))))
                     ""))
           (codeql--org-src-block (or (plist-get provenance :source) "")))))
+     (when exploration
+       (concat
+        "** Explored Flow\n"
+        (format "The %s flow of %s, with the configuration %s, %s %s, at most %s calls away.\n"
+                (if (plist-get provenance :backward) "backward" "forward")
+                (codeql--org-text (format "%s" (plist-get provenance :flow)))
+                (codeql--org-text (format "%s" (plist-get provenance :config)))
+                (cond ((plist-get provenance :end-line)
+                       (if (plist-get provenance :backward) "to the region" "from the region"))
+                      ((plist-get provenance :backward) "to point")
+                      (t "from point"))
+                (let ((description
+                       (format "%s:%s:%s%s"
+                               (file-name-nondirectory (or (plist-get provenance :file) ""))
+                               (plist-get provenance :line)
+                               (plist-get provenance :column)
+                               (if (plist-get provenance :end-line)
+                                   (format "-%s:%s" (plist-get provenance :end-line)
+                                           (plist-get provenance :end-column))
+                                 ""))))
+                  (if-let ((link (plist-get provenance :link)))
+                      (let ((link (format "codeql:%s::%s:%s" link
+                                          (plist-get provenance :line)
+                                          (plist-get provenance :column))))
+                        (format "[[%s][%s]]"
+                                (if (string-match-p "[][\\]" link) (org-link-escape link) link)
+                                (codeql--escape-org-description description)))
+                    (codeql--org-text description)))
+                (plist-get provenance :limit))
+        "** Exploration Query\n"
+        "The query that ran: the code of the query, then the exploration.\n"
+        (codeql--org-src-block (or (plist-get provenance :source) ""))))
      (when mrva
        (concat
         "** Submitted Query\n"
@@ -7874,25 +7908,35 @@ node numbers."
       (insert (format "%d -> %d;\n" from to)))
     (insert "}\n")))
 
-(defun codeql-results-path-graph ()
+(defun codeql-results-path-graph (&optional all)
   "Show the paths of the path-problem result at point as a graph.
 
 Each step is a node, from the sources at the top to the sink at the
 bottom.  Steps at the same location are the same node, so where the
 paths of the result part ways and join again shows in the graph.  When
-point is on a step, its node is selected."
-  (interactive)
+point is on a step, its node is selected.
+
+With ALL (\\[universal-argument]), show the paths of all the results of
+this page in one graph, e.g. everywhere the flow explored by
+`codeql-explore-flow' goes."
+  (interactive "P")
   (unless (derived-mode-p 'codeql-results-mode)
     (user-error "Not a CodeQL results buffer"))
   (let* ((alerts (codeql--results-alerts))
-         (index (codeql--alert-at alerts (point)))
+         (index (if all -1 (codeql--alert-at alerts (point))))
          (alert (and (>= index 0) (aref alerts index)))
-         (paths (and alert (codeql--results-paths (codeql--alert-start alert)
-                                                  (codeql--alert-end alert))))
+         (paths (if all
+                    (cl-loop for alert across alerts
+                             nconc (codeql--results-paths (codeql--alert-start alert)
+                                                          (codeql--alert-end alert)))
+                  (and alert (codeql--results-paths (codeql--alert-start alert)
+                                                    (codeql--alert-end alert)))))
          (step (save-excursion (beginning-of-line) (point)))
          (query-buffer codeql--org-query-buffer))
     (unless paths
-      (user-error "No path-problem result with paths at point"))
+      (user-error (if all
+                      "No path-problem results with paths in this buffer"
+                    "No path-problem result with paths at point")))
     (unless (and codeql--path-graph-directory
                  (file-directory-p codeql--path-graph-directory))
       (setq codeql--path-graph-directory (make-temp-file "codeql-path-graphs-" t)))
@@ -7909,13 +7953,13 @@ point is on a step, its node is selected."
                                                             (get-text-property
                                                              0 'codeql-path-step (cdr s)))))))
                         (cl-position link nodes :key #'cdr :test #'equal))))
-                 (name (format "paths-%s-%d"
+                 (name (format "paths-%s-%s"
                                (replace-regexp-in-string
                                 "[^[:alnum:].]+" "-"
                                 (string-remove-prefix
                                  "codeql-org-results:"
                                  (string-trim (buffer-name) "[* ]+" "[* ]+")))
-                               (1+ index)))
+                               (if all "all" (1+ index))))
                  (dot-path (expand-file-name (concat name ".dot")
                                              codeql--path-graph-directory)))
       (codeql--write-dot dot-path nodes edges)
@@ -7924,6 +7968,521 @@ point is on a step, its node is selected."
         (with-current-buffer buffer
           (when (and selected (codeql--graph-text-p))
             (codeql--graph-select selected)))))))
+
+;;; Partial flow
+
+(defcustom codeql-partial-flow-limit 3
+  "How far `codeql-explore-flow' follows flow from point, in calls.
+
+This is the exploration limit of the FlowExploration modules of the data
+flow library: flow is followed into functions at most this many calls
+away from the function at point.  Larger limits explore more, and take
+longer."
+  :type 'integer
+  :group 'emacs-codeql)
+
+(defvar codeql--query-result-handler)
+
+(defvar-local codeql--explore-flow-module nil
+  "The name of the flow module `codeql-explore-flow' explored last in this query.")
+
+(defconst codeql--ql-identifier-regexp "[A-Za-z_][A-Za-z0-9_]*"
+  "Matches a QL identifier.")
+
+(defvar codeql--ql-text-syntax-table
+  (let ((table (make-syntax-table)))
+    (modify-syntax-entry ?_ "_" table)
+    (modify-syntax-entry ?/ ". 124" table)
+    (modify-syntax-entry ?* ". 23b" table)
+    (modify-syntax-entry ?\n ">" table)
+    (modify-syntax-entry ?\" "\"" table)
+    (modify-syntax-entry ?\\ "\\" table)
+    (modify-syntax-entry ?\' "." table)
+    (modify-syntax-entry ?< "." table)
+    (modify-syntax-entry ?> "." table)
+    table)
+  "Syntax table for reading QL code: comments, strings and brackets.")
+
+(defmacro codeql--with-ql-text (text &rest body)
+  "Evaluate BODY in a temporary buffer holding the QL code TEXT."
+  (declare (indent 1) (debug t))
+  `(with-temp-buffer
+     (insert ,text)
+     (set-syntax-table codeql--ql-text-syntax-table)
+     (goto-char (point-min))
+     ,@body))
+
+(defun codeql--ql-code-p (pos)
+  "Return non-nil when POS is code, not in a comment or string."
+  (save-excursion
+    (save-match-data
+      (not (nth 8 (syntax-ppss pos))))))
+
+(defun codeql--ql-depth (&optional pos)
+  "Return the depth of brackets at POS, default point."
+  (save-excursion
+    (save-match-data
+      (car (syntax-ppss pos)))))
+
+(defun codeql--flow-modules (text)
+  "Return the global data flow modules that the QL code TEXT defines.
+
+Each is a (NAME CONSTRUCTOR CONFIG) list, for a definition like
+module Flow = TaintTracking::Global<Config>; which is
+\(\"Flow\" \"TaintTracking::Global\" \"Config\")."
+  (codeql--with-ql-text text
+    (let ((id codeql--ql-identifier-regexp)
+          modules)
+      (while (re-search-forward
+              (format "\\_<module[ \t\n]+\\(%s\\)[ \t\n]*=[ \t\n]*\\(\\(?:%s[ \t\n]*::[ \t\n]*\\)*Global\\(?:WithState\\)?\\)[ \t\n]*<[ \t\n]*\\(%s\\)[ \t\n]*>[ \t\n]*;"
+                      id id id)
+              nil t)
+        (when (codeql--ql-code-p (match-beginning 0))
+          (push (list (match-string-no-properties 1)
+                      (replace-regexp-in-string "[ \t\n]+" "" (match-string-no-properties 2))
+                      (match-string-no-properties 3))
+                modules)))
+      (nreverse modules))))
+
+(defun codeql--ql-module-body (text name)
+  "Return the (HEAD . BODY) of the module NAME that the QL code TEXT defines.
+
+HEAD is the text between its name and its body, e.g. \"implements
+DataFlow::ConfigSig\", and BODY the text between its braces.  Return nil
+when TEXT doesn't define NAME as a module with a body."
+  (codeql--with-ql-text text
+    (catch 'found
+      (while (re-search-forward
+              (format "\\_<module[ \t\n]+%s\\_>\\([^{=;]*\\){" (regexp-quote name))
+              nil t)
+        (when (codeql--ql-code-p (match-beginning 0))
+          (let* ((open (1- (match-end 0)))
+                 (head (string-trim (match-string-no-properties 1))))
+            (goto-char open)
+            (forward-sexp)
+            (throw 'found
+                   (cons (replace-regexp-in-string "[ \t\n]+" " " head)
+                         (buffer-substring-no-properties (1+ open) (1- (point))))))))
+      nil)))
+
+(defun codeql--ql-arity (parameters)
+  "Return the number of parameters in the QL parameter list PARAMETERS."
+  (let ((text (string-trim parameters)))
+    (if (string-empty-p text)
+        0
+      (1+ (cl-count ?, text)))))
+
+(defun codeql--ql-module-predicates (body)
+  "Return the predicates that the QL module BODY declares, but not privately.
+
+Each is a (NAME ARITY FIRST-PARAMETER-TYPE) list, FIRST-PARAMETER-TYPE
+being nil when there are no parameters.  Also return (\"FlowState\") when
+BODY declares a FlowState class."
+  (codeql--with-ql-text body
+    (let ((id codeql--ql-identifier-regexp)
+          predicates)
+      (while (re-search-forward
+              (format "\\_<\\(%s\\(?:::%s\\)*\\)[ \t\n]+\\(%s\\)[ \t\n]*(" id id id)
+              nil t)
+        (let ((start (match-beginning 0))
+              (kind (match-string-no-properties 1))
+              (name (match-string-no-properties 2))
+              (open (1- (match-end 0))))
+          (when (and (= (codeql--ql-depth start) 0)
+                     (codeql--ql-code-p start)
+                     (not (member kind '("class" "module" "import" "newtype" "and" "or" "not"
+                                         "exists" "forall" "forex" "if" "then" "else"))))
+            (let* ((declaration-start
+                    (save-excursion
+                      (goto-char start)
+                      (if (re-search-backward "[;}]" nil t) (1+ (point)) (point-min))))
+                   (modifiers (buffer-substring-no-properties declaration-start start)))
+              (goto-char open)
+              (forward-sexp)
+              (unless (string-match-p "\\_<private\\_>" modifiers)
+                (let ((parameters (buffer-substring-no-properties (1+ open) (1- (point)))))
+                  (push (list name
+                              (codeql--ql-arity parameters)
+                              (when (string-match (format "\\`[ \t\n]*\\(%s\\(?:::%s\\)*\\)" id id)
+                                                  parameters)
+                                (match-string 1 parameters)))
+                        predicates)))))))
+      (goto-char (point-min))
+      (when (re-search-forward "\\_<class[ \t\n]+FlowState\\_>" nil t)
+        (push (list "FlowState") predicates))
+      (nreverse predicates))))
+
+(defun codeql--ql-strip-select (text)
+  "Return the QL query TEXT without its QLDoc, path graph and select clause.
+
+So that another query can define its own metadata, path graph and select
+clause on top of the code of TEXT."
+  (codeql--with-ql-text text
+    ;; the QLDoc of the query, with its metadata
+    (skip-chars-forward " \t\n")
+    (when (looking-at-p "/\\*\\*")
+      (forward-comment 1)
+      (delete-region (point-min) (point)))
+    ;; the edges of its path graph
+    (goto-char (point-min))
+    (while (re-search-forward "^[ \t]*import[ \t]+[A-Za-z0-9_:.]*::PathGraph[ \t]*$" nil t)
+      (when (codeql--ql-code-p (match-beginning 0))
+        (replace-match "")))
+    ;; the select clause runs from `from', `where' or `select' to the
+    ;; next top-level declaration
+    (goto-char (point-min))
+    (let ((clause "^\\(from\\|where\\|select\\)\\_>")
+          (declaration
+           (concat "^\\(/\\*\\*\\|\\(import\\|module\\|class\\|predicate\\|private\\|deprecated\\|cached\\|pragma\\|bindingset\\|abstract\\|final\\|newtype\\|query\\|signature\\|external\\|additional\\|overlay\\)\\_>\\|"
+                   "[A-Za-z_][A-Za-z0-9_:]*[ \t]+[a-z][A-Za-z0-9_]*[ \t]*(\\)")))
+      (while (re-search-forward clause nil t)
+        (let ((start (match-beginning 0)))
+          (when (and (codeql--ql-code-p start)
+                     (= (codeql--ql-depth start) 0))
+            (forward-line 1)
+            (while (and (not (eobp))
+                        (not (and (looking-at declaration)
+                                  (not (looking-at-p "\\(from\\|where\\|select\\|and\\|or\\|not\\|exists\\)\\_>"))
+                                  (codeql--ql-code-p (point))
+                                  (= (codeql--ql-depth) 0))))
+              (forward-line 1))
+            (delete-region start (point))
+            (goto-char start)))))
+    (string-trim (buffer-string))))
+
+(defun codeql--ql-string (string)
+  "Return STRING as a QL string literal."
+  (format "\"%s\"" (replace-regexp-in-string "[\"\\]" "\\\\\\&" string)))
+
+(defun codeql--ql-imports (text)
+  "Return the module paths that the QL code TEXT imports, like \"a.b.C\"."
+  (codeql--with-ql-text text
+    (let (imports)
+      (while (re-search-forward "^[ \t]*\\(?:private[ \t]+\\)?import[ \t]+\\([A-Za-z0-9_.]+\\)[ \t]*\\(?:as[ \t]+[A-Za-z0-9_]+[ \t]*\\)?$" nil t)
+        (when (codeql--ql-code-p (match-beginning 0))
+          (push (match-string-no-properties 1) imports)))
+      (nreverse imports))))
+
+(defun codeql--ql-import-files (text directory library-path)
+  "Return the QL library files that the QL code TEXT imports.
+
+Imports are looked up in DIRECTORY, the directory of TEXT, then in the
+directories of LIBRARY-PATH."
+  (cl-loop for import in (codeql--ql-imports text)
+           for relative = (concat (replace-regexp-in-string "\\." "/" import) ".qll")
+           for file = (cl-loop for dir in (cons directory (append library-path nil))
+                               for file = (expand-file-name relative dir)
+                               when (file-readable-p file) return file)
+           when file collect file))
+
+(defun codeql--explore-flow-candidates (text directory library-path)
+  "Return the flow modules that the query TEXT can explore.
+
+Each is a (NAME CONSTRUCTOR CONFIG HEAD PREDICATES) list, for the flow
+modules defined in TEXT or in the libraries it imports from DIRECTORY or
+LIBRARY-PATH, whose configuration module is defined next to them.  See
+`codeql--flow-modules', `codeql--ql-module-body' and
+`codeql--ql-module-predicates'."
+  (let ((texts (cons text
+                     (mapcar (lambda (file)
+                               (with-temp-buffer
+                                 (insert-file-contents file)
+                                 (buffer-string)))
+                             (codeql--ql-import-files text directory library-path)))))
+    (cl-loop for code in texts
+             nconc (cl-loop for (name constructor config) in (codeql--flow-modules code)
+                            for module = (codeql--ql-module-body code config)
+                            when module
+                            collect (list name constructor config (car module)
+                                          (codeql--ql-module-predicates (cdr module)))))))
+
+(defun codeql--explore-flow-query (text flow target backward limit)
+  "Return a query exploring the data flow of FLOW from TARGET.
+
+TEXT is the code of the query whose flow module FLOW is explored, see
+`codeql--explore-flow-candidates'.  TARGET is a plist with the :path of
+a file in the database, and the 1-based :line and :column of point in
+it, or the :line, :column, :end-line and :end-column of a region.
+Flow is followed forwards from the data flow nodes at TARGET, or
+backwards to them when BACKWARD is non-nil, at most LIMIT calls away.
+
+The query defines a configuration whose sources (or sinks, BACKWARD) are
+the nodes at TARGET, and that uses the other predicates of the
+configuration of FLOW.  It selects where flow stops: the nodes without
+further steps, and those that are sinks (or sources, BACKWARD) of the
+configuration of FLOW, see FlowExploration in the data flow library."
+  (pcase-let* ((`(,name ,constructor ,config ,head ,predicates) flow)
+               (stateful (assoc "FlowState" predicates))
+               (node-type (or (seq-some (lambda (p)
+                                          (and (member (car p) '("isSource" "isSink"))
+                                               (nth 2 p)))
+                                        predicates)
+                              "DataFlow::Node"))
+               (point (if backward "isSink" "isSource"))
+               (other (if backward "isSource" "isSink"))
+               (state-from (seq-find (lambda (p)
+                                       (and (member (car p) (list point other))
+                                            (eql (nth 1 p) 2)))
+                                     predicates))
+               (line (plist-get target :line))
+               (column (plist-get target :column))
+               (end-line (plist-get target :end-line))
+               (end-column (plist-get target :end-column))
+               (other-check
+                (mapconcat (lambda (p)
+                             (format "%s::%s(n%s)" config other
+                                     (if (eql (nth 1 p) 2) ", _" "")))
+                           (seq-filter (lambda (p) (equal (car p) other)) predicates)
+                           " or "))
+               (other-check (if (string-empty-p other-check) "none()" other-check)))
+    (concat
+     "/**\n"
+     (format " * @name Partial flow of %s %s %s:%s:%s\n"
+             name (if backward "to" "from")
+             (file-name-nondirectory (plist-get target :path)) line column)
+     " * @kind path-problem\n"
+     " * @problem.severity recommendation\n"
+     " * @id emacs-codeql/partial-flow\n"
+     " */\n\n"
+     (codeql--ql-strip-select text)
+     "\n\n// the flow of " name " explored by emacs-codeql, see `codeql-explore-flow'\n\n"
+     (format "predicate ecqlCovers(%s node) {\n" node-type)
+     "  exists(Location l | l = node.getLocation() |\n"
+     (format "    l.getFile().getAbsolutePath() = %s and\n"
+             (codeql--ql-string (plist-get target :path)))
+     (if end-line
+         (format "    (l.getStartLine() > %d or l.getStartLine() = %d and l.getStartColumn() >= %d) and\n    (l.getEndLine() < %d or l.getEndLine() = %d and l.getEndColumn() <= %d)\n"
+                 line line column end-line end-line end-column)
+       (format "    (l.getStartLine() < %d or l.getStartLine() = %d and l.getStartColumn() <= %d) and\n    (l.getEndLine() > %d or l.getEndLine() = %d and l.getEndColumn() >= %d)\n"
+               line line column line line column))
+     "  )\n}\n\n"
+     "bindingset[inner, outer]\n"
+     "predicate ecqlStrictlyWithin(Location inner, Location outer) {\n"
+     "  (inner.getStartLine() > outer.getStartLine() or\n"
+     "   inner.getStartLine() = outer.getStartLine() and inner.getStartColumn() >= outer.getStartColumn()) and\n"
+     "  (inner.getEndLine() < outer.getEndLine() or\n"
+     "   inner.getEndLine() = outer.getEndLine() and inner.getEndColumn() <= outer.getEndColumn()) and\n"
+     "  not (inner.getStartLine() = outer.getStartLine() and inner.getStartColumn() = outer.getStartColumn() and\n"
+     "       inner.getEndLine() = outer.getEndLine() and inner.getEndColumn() = outer.getEndColumn())\n"
+     "}\n\n"
+     (format "/** The %s nodes %s. */\n"
+             (if end-line "outermost" "innermost")
+             (if end-line "in the region" "at point"))
+     (format "predicate ecqlAtPoint(%s node) {\n" node-type)
+     (format "  ecqlCovers(node) and\n  not exists(%s other | ecqlCovers(other) |\n" node-type)
+     (if end-line
+         "    ecqlStrictlyWithin(node.getLocation(), other.getLocation())\n"
+       "    ecqlStrictlyWithin(other.getLocation(), node.getLocation())\n")
+     "  )\n}\n\n"
+     (format "module EcqlExploreConfig %s {\n" head)
+     (when stateful
+       (format "  class FlowState = %s::FlowState;\n\n" config))
+     (if stateful
+         (format "  predicate %s(%s node, FlowState state) {\n    ecqlAtPoint(node) and %s\n  }\n"
+                 point node-type
+                 (if state-from
+                     (format "%s::%s(_, state)" config (car state-from))
+                   "state = state"))
+       (format "  predicate %s(%s node) { ecqlAtPoint(node) }\n" point node-type))
+     (mapconcat (lambda (p)
+                  (format "\n  predicate %s = %s::%s/%d;\n" (car p) config (car p) (nth 1 p)))
+                (seq-filter (lambda (p) (and (nth 1 p) (not (equal (car p) point))))
+                            predicates)
+                "")
+     "}\n\n"
+     (format "module EcqlExploreFlow = %s<EcqlExploreConfig>;\n\n" constructor)
+     (format "int ecqlExplorationLimit() { result = %d }\n\n" limit)
+     (format "module EcqlExploration = EcqlExploreFlow::FlowExploration%s<ecqlExplorationLimit/0>;\n\n"
+             (if backward "Rev" "Fwd"))
+     "import EcqlExploration::PartialPathGraph\n\n"
+     (format "predicate ecqlConfigured(%s n) { %s }\n\n" node-type other-check)
+     "/**\n"
+     " * Holds if the flow explored from (or to, backwards) POINT stops at\n"
+     " * NODE, as described by HOW.\n"
+     " */\n"
+     "predicate ecqlStop(\n"
+     "  EcqlExploration::PartialPathNode point, EcqlExploration::PartialPathNode node, string how\n"
+     ") {\n"
+     "  exists(int dist |\n"
+     (if backward
+         (concat
+          "    EcqlExploration::partialFlow(node, point, dist) and\n"
+          "    (\n"
+          (format "      ecqlConfigured(node.getNode()) and how = \"comes from a source of %s here\"\n" config)
+          "      or\n"
+          "      not ecqlConfigured(node.getNode()) and\n"
+          "      not exists(EcqlExploration::PartialPathNode pred | pred.getASuccessor() = node) and\n"
+          "      if dist >= ecqlExplorationLimit()\n"
+          "      then how = \"starts here, at the exploration limit of \" + dist + \" calls\"\n"
+          "      else how = \"starts here\"\n"
+          "    )\n")
+       (concat
+        "    EcqlExploration::partialFlow(point, node, dist) and\n"
+        "    (\n"
+        (format "      ecqlConfigured(node.getNode()) and how = \"reaches a sink of %s here\"\n" config)
+        "      or\n"
+        "      not ecqlConfigured(node.getNode()) and\n"
+        "      not exists(node.getASuccessor()) and\n"
+        "      if dist >= ecqlExplorationLimit()\n"
+        "      then how = \"stops here, at the exploration limit of \" + dist + \" calls\"\n"
+        "      else how = \"stops here\"\n"
+        "    )\n"))
+     "  )\n"
+     "}\n\n"
+     "from EcqlExploration::PartialPathNode point, EcqlExploration::PartialPathNode node, string how\n"
+     "where\n"
+     "  // one path for each data flow node, between the path nodes with the\n"
+     "  // shortest access paths\n"
+     "  ecqlStop(_, node, how) and\n"
+     "  node =\n"
+     "    min(EcqlExploration::PartialPathNode other |\n"
+     "      ecqlStop(_, other, how) and other.getNode() = node.getNode()\n"
+     "    |\n"
+     "      other order by other.toString().length(), other.toString()\n"
+     "    ) and\n"
+     "  point =\n"
+     "    min(EcqlExploration::PartialPathNode other |\n"
+     "      ecqlStop(other, node, how)\n"
+     "    |\n"
+     "      other order by other.toString().length(), other.toString()\n"
+     "    )\n"
+     (if backward
+         "select node.getNode(), node, point, \"Flow to $@ \" + how + \".\", point.getNode(), point.toString()\n"
+       "select node.getNode(), point, node, \"Flow from $@ \" + how + \".\", point.getNode(), point.toString()\n"))))
+
+(defun codeql--explore-flow-target (path)
+  "Return the target of `codeql-explore-flow' at point or in the region.
+
+PATH is the path of this source archive file in the database, see
+`codeql--explore-flow-query'."
+  (let ((column (lambda (pos) (1+ (- pos (save-excursion (goto-char pos) (line-beginning-position)))))))
+    (if (use-region-p)
+        (let ((beg (region-beginning))
+              (end (save-excursion
+                     (goto-char (region-end))
+                     (skip-chars-backward " \t\n" (region-beginning))
+                     (point))))
+          (list :path path
+                :line (line-number-at-pos beg) :column (funcall column beg)
+                :end-line (line-number-at-pos end) :end-column (1- (funcall column end))))
+      (list :path path :line (line-number-at-pos) :column (funcall column (point))))))
+
+(defun codeql--explore-flow-label (provenance)
+  "Describe the exploration of PROVENANCE, e.g. \"flow from routes.js:5:14\"."
+  (format "flow %s %s:%s:%s"
+          (if (plist-get provenance :backward) "to" "from")
+          (file-name-nondirectory (or (plist-get provenance :file) ""))
+          (plist-get provenance :line)
+          (plist-get provenance :column)))
+
+(defun codeql--explore-flow-choose (candidates query-name)
+  "Return the flow module of CANDIDATES to explore in the query QUERY-NAME.
+
+Ask which one when there are several, offering the last one first."
+  (cond
+   ((null candidates)
+    (user-error "%s defines or imports no flow module like module Flow = TaintTracking::Global<Config>; with its configuration, so there is no flow to explore"
+                query-name))
+   ((null (cdr candidates)) (car candidates))
+   (t
+    (let* ((names (mapcar #'car candidates))
+           (default (if (member codeql--explore-flow-module names)
+                        codeql--explore-flow-module
+                      (car names)))
+           (name (completing-read (format-prompt "Explore the flow of" default)
+                                  names nil t nil nil default)))
+      (assoc name candidates)))))
+
+(defun codeql-explore-flow (&optional backward)
+  "Explore where data flows from point, in a database source archive file.
+
+This answers why a path-problem query finds no path: flow is followed
+from the data flow node at point, or the nodes in the active region,
+with the configuration of a flow module of the query that opened this
+file, but from here instead of its sources.  The results show where the
+flow stops, as paths from point: the nodes without further steps, those
+at the exploration limit `codeql-partial-flow-limit', and the sinks of
+the configuration it reaches.  `codeql-results-path-graph' with a
+prefix argument draws all of them as a single graph.
+
+With BACKWARD (\\[universal-argument]), follow flow backwards instead,
+to the nodes at point: where it starts, and the sources it comes from.
+
+The query that runs is shown in the Query Source section of the
+results.  Its code is that of the query buffer, saved or not, without
+its select clause, followed by the exploration.  It is written next to
+the query while it runs."
+  (interactive "P")
+  (let ((src-filename (buffer-file-name)))
+    (unless (and (buffer-live-p codeql--org-query-buffer)
+                 src-filename
+                 (with-current-buffer codeql--org-query-buffer
+                   (and codeql--database-source-archive-root
+                        (codeql--database-src-path-p src-filename))))
+      (codeql--not-a-database-file))
+    (let* ((query-buffer codeql--org-query-buffer)
+           (target (codeql--explore-flow-target
+                    (with-current-buffer query-buffer
+                      (codeql--archive-path-from-org-filename
+                       (codeql--tramp-unwrap src-filename)))))
+           (src-buffer (current-buffer)))
+      (with-current-buffer query-buffer
+        (codeql--require-database)
+        (unless (codeql--resolve-query-paths (buffer-file-name))
+          (user-error "Could not resolve the library path of %s" (buffer-name)))
+        (let* ((query-path (buffer-file-name))
+               (text (save-restriction (widen) (buffer-substring-no-properties
+                                                (point-min) (point-max))))
+               (flow (codeql--explore-flow-choose
+                      (codeql--explore-flow-candidates
+                       text (file-name-directory query-path)
+                       (mapcar #'codeql--tramp-wrap (append codeql--library-path nil)))
+                      (buffer-name)))
+               (limit codeql-partial-flow-limit)
+               (source (codeql--explore-flow-query text flow target backward limit))
+               (generated (expand-file-name
+                           (format ".codeql-explore-%s" (file-name-nondirectory query-path))
+                           (file-name-directory query-path)))
+               (provenance (list :kind 'partial-flow
+                                 :path query-path
+                                 :flow (car flow)
+                                 :config (nth 2 flow)
+                                 :backward (and backward t)
+                                 :limit limit
+                                 :file (plist-get target :path)
+                                 :link (concat
+                                        (codeql--encode-link-path
+                                         (codeql--tramp-wrap codeql--database-source-archive-root))
+                                        (codeql--encode-link-path (plist-get target :path)))
+                                 :line (plist-get target :line)
+                                 :column (plist-get target :column)
+                                 :end-line (plist-get target :end-line)
+                                 :end-column (plist-get target :end-column)
+                                 :source source))
+               (label (codeql--explore-flow-label provenance)))
+          (setq codeql--explore-flow-module (car flow))
+          (let ((coding-system-for-write 'utf-8-unix))
+            (write-region source nil generated nil 'silent))
+          (message "Exploring the %s of %s, at most %d calls away"
+                   label (car flow) limit)
+          (let ((codeql--query-result-handler
+                 (lambda (outcome)
+                   (if (eq (plist-get outcome :status) 'error)
+                       (message "%s (the exploration query is kept in %s)"
+                                (plist-get outcome :message) generated)
+                     (ignore-errors (delete-file generated))
+                     (if (eq (plist-get outcome :status) 'empty)
+                         (message "No %s: no data flow node of %s at %s:%s:%s; put point on an expression"
+                                  label (car flow) (file-name-nondirectory (plist-get target :path))
+                                  (plist-get target :line) (plist-get target :column))
+                       (codeql--query-run-show outcome)
+                       (message "Where the %s of %s %s, as paths; %s draws all of them as one graph"
+                                label (car flow)
+                                (if backward "starts" "stops")
+                                (substitute-command-keys
+                                 "\\[universal-argument] \\[codeql-results-path-graph]")))))))
+            (codeql--query-server-run-query-from-path
+             generated nil nil src-filename src-buffer provenance)))))))
 
 (defun codeql--process-ast (json src-filename src-root src-buffer)
   ;; only allow this to be called as part of a templated flow
@@ -7939,11 +8498,18 @@ point is on a step, its node is selected."
 (defvar codeql--results-marker-suffix nil
   "When non-nil, a description added to the names of new results buffers.")
 
-(defun codeql--results-marker (query-path)
-  "Return the marker that names the results buffer of QUERY-PATH."
-  (concat (file-name-nondirectory query-path)
-          (when codeql--results-marker-suffix
-            (format " (%s)" codeql--results-marker-suffix))))
+(defun codeql--results-marker (query-path &optional provenance)
+  "Return the marker that names the results buffer of QUERY-PATH.
+
+The results of `codeql-explore-flow', whose PROVENANCE says so, are
+named after the explored query and where the flow was explored."
+  (let ((exploration (eq (plist-get provenance :kind) 'partial-flow)))
+    (concat (file-name-nondirectory
+             (or (and exploration (plist-get provenance :path)) query-path))
+            (when exploration
+              (format " (%s)" (codeql--explore-flow-label provenance)))
+            (when codeql--results-marker-suffix
+              (format " (%s)" codeql--results-marker-suffix)))))
 
 (defun codeql--render-sarif-results (results query-buffer footer marker
                                              &optional link-prefix context)
@@ -8089,7 +8655,7 @@ QUERY-PATH, and is shown in the Query Source section of the results."
                 (message "%s" (codeql--no-results-message query-path provenance db-path))
               (let ((rendered (codeql--render-sarif-results
                                results query-buffer footer
-                               (codeql--results-marker query-path)
+                               (codeql--results-marker query-path provenance)
                                nil
                                (list :provenance provenance
                                      :database db-path
@@ -8128,7 +8694,7 @@ QUERY-PATH, and is shown in the Query Source section of the results."
             (progn
               (codeql--org-render-raw-query-results
                (cdr setup) query-buffer footer
-               (codeql--results-marker query-path)
+               (codeql--results-marker query-path provenance)
                (car setup)
                (list :provenance provenance
                      :database db-path
@@ -9063,8 +9629,11 @@ This names the run in query history, after the time it completed."
                (replace-regexp-in-string "[ \t\n]+" " "
                                          (string-trim (or (plist-get provenance :input) "")))
                60 nil nil "..."))
-    (format "%s (%s)" (file-name-nondirectory query-path)
-            (codeql--run-kind-label quick-eval))))
+    (if (eq (plist-get provenance :kind) 'partial-flow)
+        (format "%s (%s)" (file-name-nondirectory (plist-get provenance :path))
+                (codeql--explore-flow-label provenance))
+      (format "%s (%s)" (file-name-nondirectory query-path)
+              (codeql--run-kind-label quick-eval)))))
 
 (defun codeql--no-results-message (query-path provenance db-path)
   "Say that the run of QUERY-PATH with PROVENANCE found nothing in DB-PATH.

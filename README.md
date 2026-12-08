@@ -49,6 +49,7 @@ New features, and features ported from elsewhere, should remove a guess and show
 - A `codeql-doctor` health report of the setup
 - AST Viewer with xref backend support
 - Rendering of graph results with graphviz, and a CFG viewer
+- Partial flow exploration from point, to see where the data flow of a path-problem query stops
 
 ## Requirements
 
@@ -573,10 +574,23 @@ The nodes are drawn with `codeql-graph-node-face` (bold) and the selected one, a
 `M-x RET codeql-view-cfg RET` shows the control flow graph of the function at point in a database source archive file, like the vscode extension's CFG viewer. It runs the printCfg query of the database language's library pack, which is available for e.g. C/C++, C#, Java, Python, Ruby and Swift. For JavaScript, which ships no printCfg query, `emacs-codeql` uses its own bundled query from the `queries` directory, so make sure your package recipe includes it (e.g. `:files (:defaults "bin" "queries")`). In text diagrams, the innermost node at point is selected when the graph is shown; graphs that don't know a position open on their first node with edges.
 
 `M-x codeql-results-path-graph` in a results buffer shows the paths of the path-problem result at point as a graph, with its sources at the top and its sink at the bottom. Steps at the same location are a single node, so you can see where the paths of a result part ways and join again. With point on a step of a path, its node is selected.
+With a prefix argument (`C-u M-x codeql-results-path-graph`), the paths of all the results of the page are drawn as one graph, such as everything a flow exploration reached.
 
 ![screenshot](img/codeql-ast-viewer.png?raw=true "emacs-codeql")
 
 There is AST xref support bound to `M->` in any database source file that also has an active AST viewer buffer open.
+
+### Exploring partial flow
+
+When a path-problem query finds no path, the question is where the flow stops. `M-x codeql-explore-flow` in a database source archive file answers it from the node at point: it follows the data flow of a flow module of the query that opened the file, like `module Flow = TaintTracking::Global<Config>;`, with its configuration (barriers, additional steps, flow states, ...) but starting at point instead of at its sources. The results show, as paths from point, where the flow stops:
+
+- `Flow from x stops here.`: no further step, for instance a call into code the configuration doesn't model;
+- `stops here, at the exploration limit of N calls`: `codeql-partial-flow-limit` (3) calls away from point, so it may go on;
+- `reaches a sink of Config here.`: the flow gets to a sink, so look at the source side instead.
+
+With `C-u`, the flow is followed backwards to point instead: where it starts, and the sources of the configuration it comes from. With an active region, the outermost data flow nodes in the region are explored instead of the innermost one at point. When the query has several flow modules, you choose one; the flow modules of the libraries the query imports, like `CommandInjectionFlow`, count too.
+
+The query that runs is generated from the query buffer, saved or not: its code without its select clause, then a configuration whose sources (or sinks) are the nodes at point and whose other predicates are those of the explored configuration, and the `FlowExplorationFwd`/`FlowExplorationRev` modules of the data flow library. It is shown in the Query Source section of the results, and written next to the query (as `.codeql-explore-NAME.ql`) only while it runs, or kept there when it fails so you can look at it. `C-u M-x codeql-results-path-graph` in the results draws everywhere the explored flow goes as one graph.
 
 ### Query X-Ray
 

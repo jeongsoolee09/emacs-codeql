@@ -4120,5 +4120,294 @@ As strings of their rows, texts and faces."
     (set-buffer-modified-p nil)
     (setq buffer-file-name nil)))
 
+;;; Exploring partial flow
+
+(defconst codeql-test--flow-query
+  "/**
+ * @name Request data reaches a shell command
+ * @kind path-problem
+ * @id test/injection
+ */
+
+import javascript
+import semmle.javascript.Helpers as H
+
+module Config implements DataFlow::StateConfigSig {
+  class FlowState = string;
+
+  predicate isSource(DataFlow::Node source, FlowState state) {
+    source instanceof RemoteFlowSource and state = \"tainted\"
+  }
+
+  predicate isSink(DataFlow::Node sink, FlowState state) {
+    sink = DataFlow::moduleMember(\"child_process\", \"exec\").getACall().getArgument(0) and
+    state = \"tainted\"
+  }
+
+  // predicate isBarrier(DataFlow::Node node) { none() }
+  predicate isBarrier(DataFlow::Node node) { node = helper() }
+
+  private DataFlow::Node helper() { none() }
+
+  predicate isAdditionalFlowStep(DataFlow::Node a, FlowState s1, DataFlow::Node b, FlowState s2) {
+    none()
+  }
+}
+
+module Flow = TaintTracking::GlobalWithState<Config>;
+
+/* module Old = DataFlow::Global<Other>; */
+module Other implements DataFlow::ConfigSig {
+  predicate isSource(DataFlow::Node n) { none() }
+
+  predicate isSink(DataFlow::Node n) { none() }
+}
+
+module OtherFlow = DataFlow::Global<Other>;
+
+import Flow::PathGraph
+
+from Flow::PathNode source, Flow::PathNode sink
+where Flow::flowPath(source, sink)
+select sink.getNode(), source, sink, \"Request data from $@ reaches this call.\", source.getNode(),
+  \"here\"
+
+predicate afterSelect() { any() }
+"
+  "A path-problem query with a stateful flow module and a plain one.")
+
+(ert-deftest codeql-test-explore-flow-query ()
+  "Exploration queries reuse the configuration of a flow module of the query."
+  (let ((text codeql-test--flow-query))
+    (should (equal (codeql--flow-modules text)
+                   '(("Flow" "TaintTracking::GlobalWithState" "Config")
+                     ("OtherFlow" "DataFlow::Global" "Other"))))
+    (should (equal (car (codeql--ql-module-body text "Config"))
+                   "implements DataFlow::StateConfigSig"))
+    ;; private and commented out predicates aren't part of the configuration
+    (should (equal (codeql--ql-module-predicates (cdr (codeql--ql-module-body text "Config")))
+                   '(("isSource" 2 "DataFlow::Node")
+                     ("isSink" 2 "DataFlow::Node")
+                     ("isBarrier" 1 "DataFlow::Node")
+                     ("isAdditionalFlowStep" 4 "DataFlow::Node")
+                     ("FlowState"))))
+    (should (equal (codeql--ql-imports text) '("javascript" "semmle.javascript.Helpers")))
+    (let ((stripped (codeql--ql-strip-select text)))
+      (should (string-prefix-p "import javascript" stripped))
+      (should-not (string-match-p "@kind\\|PathGraph\\|flowPath\\|\"here\"" stripped))
+      (should (string-match-p "module OtherFlow = DataFlow::Global<Other>;" stripped))
+      (should (string-match-p "predicate afterSelect() { any() }" stripped)))
+    (let* ((flow (car (codeql--explore-flow-candidates text "/nonexistent/" nil)))
+           (target '(:path "/src/a \"b\".js" :line 5 :column 14))
+           (forward (codeql--explore-flow-query text flow target nil 3))
+           (backward (codeql--explore-flow-query
+                      text flow '(:path "/src/a.js" :line 6 :column 3 :end-line 6 :end-column 9)
+                      t 4)))
+      (should (equal (mapcar #'car (codeql--explore-flow-candidates text "/nonexistent/" nil))
+                     '("Flow" "OtherFlow")))
+      (dolist (expected
+               '("@kind path-problem"
+                 "@name Partial flow of Flow from a \"b\".js:5:14"
+                 "getAbsolutePath() = \"/src/a \\\"b\\\".js\""
+                 "l.getStartColumn() <= 14"
+                 "module EcqlExploreConfig implements DataFlow::StateConfigSig {"
+                 "class FlowState = Config::FlowState;"
+                 "predicate isSource(DataFlow::Node node, FlowState state) {\n    ecqlAtPoint(node) and Config::isSource(_, state)"
+                 "predicate isSink = Config::isSink/2;"
+                 "predicate isBarrier = Config::isBarrier/1;"
+                 "predicate isAdditionalFlowStep = Config::isAdditionalFlowStep/4;"
+                 "module EcqlExploreFlow = TaintTracking::GlobalWithState<EcqlExploreConfig>;"
+                 "result = 3"
+                 "EcqlExploreFlow::FlowExplorationFwd<ecqlExplorationLimit/0>"
+                 "import EcqlExploration::PartialPathGraph"
+                 "Config::isSink(n, _)"
+                 "reaches a sink of Config here"
+                 "\"Flow from $@ \""))
+        (should (string-search expected forward)))
+      (should-not (string-search "predicate isSource =" forward))
+      (should-not (string-search "helper" (substring forward (string-search "EcqlExploreConfig" forward))))
+      (should-not (string-search "import Flow::PathGraph" forward))
+      (dolist (expected
+               '("@name Partial flow of Flow to a.js:6:3"
+                 "l.getStartColumn() >= 3"
+                 "l.getEndColumn() <= 9"
+                 "ecqlStrictlyWithin(node.getLocation(), other.getLocation())"
+                 "predicate isSink(DataFlow::Node node, FlowState state)"
+                 "predicate isSource = Config::isSource/2;"
+                 "FlowExplorationRev<ecqlExplorationLimit/0>"
+                 "result = 4"
+                 "comes from a source of Config here"
+                 "\"Flow to $@ \""))
+        (should (string-search expected backward)))
+      (should-not (string-search "predicate isSink =" backward)))))
+
+(ert-deftest codeql-test-explore-flow ()
+  "Exploring flow at point runs a generated query next to the explored one."
+  (let* ((dir (file-name-as-directory (make-temp-file "codeql-test-explore-" t)))
+         (archive (expand-file-name "db/src/" dir))
+         (query-path (expand-file-name "Injection.ql" dir))
+         (src-path (expand-file-name "app/routes.js" archive))
+         (generated (expand-file-name ".codeql-explore-Injection.ql" dir))
+         query-buffer src-buffer run messages)
+    (unwind-protect
+        (progn
+          (make-directory (file-name-directory src-path) t)
+          (with-temp-file src-path (insert "const a = 1;\nconst id = req.params.id;\n"))
+          (with-temp-file query-path (insert codeql-test--flow-query))
+          (setq query-buffer (generate-new-buffer "Injection.ql"))
+          (with-current-buffer query-buffer
+            (insert codeql-test--flow-query)
+            (setq buffer-file-name query-path)
+            (setq major-mode 'ql-tree-sitter-mode)
+            (setq codeql--database-source-archive-root (directory-file-name archive))
+            ;; unsaved edits are explored too
+            (goto-char (point-max))
+            (insert "\npredicate unsaved() { any() }\n"))
+          (setq src-buffer (find-file-noselect src-path))
+          (with-current-buffer src-buffer
+            (setq codeql--org-query-buffer query-buffer)
+            (goto-char (point-min))
+            (forward-line 1)
+            (search-forward "req")
+            (backward-char 2))
+          (cl-letf (((symbol-function 'codeql--require-database) #'ignore)
+                    ((symbol-function 'codeql--resolve-query-paths) (lambda (_) t))
+                    ((symbol-function 'completing-read)
+                     (lambda (_prompt _collection &rest _) "Flow"))
+                    ((symbol-function 'message)
+                     (lambda (format &rest args) (push (apply #'format format args) messages)))
+                    ((symbol-function 'codeql--query-run-show) #'ignore)
+                    ((symbol-function 'codeql--query-server-run-query-from-path)
+                     (lambda (path quick-eval _template src-filename _src-buffer provenance)
+                       (setq run (list :path path :quick-eval quick-eval
+                                       :src-filename src-filename :provenance provenance
+                                       :handler codeql--query-result-handler
+                                       :buffer (current-buffer)
+                                       :text (with-temp-buffer
+                                               (insert-file-contents path)
+                                               (buffer-string)))))))
+            (with-current-buffer src-buffer
+              (codeql-explore-flow))
+            (should (equal (plist-get run :path) generated))
+            (should (eq (plist-get run :buffer) query-buffer))
+            (should-not (plist-get run :quick-eval))
+            (let ((provenance (plist-get run :provenance))
+                  (text (plist-get run :text)))
+              (should (eq (plist-get provenance :kind) 'partial-flow))
+              (should (equal (plist-get provenance :path) query-path))
+              (should (equal (plist-get provenance :flow) "Flow"))
+              (should (equal (plist-get provenance :file) "/app/routes.js"))
+              (should (equal (plist-get provenance :line) 2))
+              (should (equal (plist-get provenance :column) 13))
+              (should-not (plist-get provenance :backward))
+              (should (equal (plist-get provenance :source) text))
+              (should (string-search "predicate unsaved() { any() }" text))
+              (should (string-search "getAbsolutePath() = \"/app/routes.js\"" text))
+              (should (string-search "FlowExplorationFwd" text))
+              (should (equal (codeql--results-marker generated provenance)
+                             "Injection.ql (flow from routes.js:2:13)"))
+              (should (equal (codeql--query-run-history-name generated nil provenance)
+                             "Injection.ql (flow from routes.js:2:13)"))
+              (let ((org (codeql--results-query-source-org (list :provenance provenance))))
+                (should (string-search ":CODEQL_EVALUATION: partial-flow" org))
+                (should (string-search "** Explored Flow" org))
+                (should (string-search
+                         (format "The forward flow of Flow, with the configuration Config, from point [[codeql:%s/app/routes.js::2:13][routes.js:2:13]], at most"
+                                 (directory-file-name archive))
+                         org))
+                (should (string-search "** Exploration Query\n" org))
+                (should (string-search "FlowExplorationFwd" org))))
+            ;; no node at point
+            (funcall (plist-get run :handler) '(:status empty))
+            (should-not (file-exists-p generated))
+            (should (string-match-p "No flow from routes.js:2:13: no data flow node of Flow"
+                                    (car messages)))
+            ;; failures keep the query to look at
+            (with-current-buffer src-buffer
+              (codeql-explore-flow '(4)))
+            (should (string-search "FlowExplorationRev" (plist-get run :text)))
+            (should (plist-get (plist-get run :provenance) :backward))
+            (funcall (plist-get run :handler) '(:status error :message "Compilation failed"))
+            (should (file-exists-p generated))
+            (should (string-search "the exploration query is kept in" (car messages)))
+            ;; results are shown and the query removed
+            (funcall (plist-get run :handler) '(:status results))
+            (should-not (file-exists-p generated))
+            (should (string-match-p "Where the flow to routes.js:2:13 of Flow starts, as paths" (car messages)))
+            ;; outside of a source archive
+            (with-temp-buffer
+              (should-error (codeql-explore-flow) :type 'user-error))))
+      (when (buffer-live-p src-buffer)
+        (with-current-buffer src-buffer (set-buffer-modified-p nil))
+        (kill-buffer src-buffer))
+      (when (buffer-live-p query-buffer)
+        (with-current-buffer query-buffer
+          (set-buffer-modified-p nil)
+          (setq buffer-file-name nil))
+        (kill-buffer query-buffer))
+      (delete-directory dir t))))
+
+(ert-deftest codeql-test-explore-flow-no-flow-module ()
+  "A query without a flow module says there is nothing to explore."
+  (should-error (codeql--explore-flow-choose nil "Q.ql") :type 'user-error)
+  (should (string-match-p "Q.ql defines or imports no flow module"
+                          (condition-case err (codeql--explore-flow-choose nil "Q.ql")
+                            (user-error (cadr err))))))
+
+(ert-deftest codeql-test-explore-flow-imported-module ()
+  "Flow modules of the libraries a query imports can be explored."
+  (let* ((dir (file-name-as-directory (make-temp-file "codeql-test-lib-" t)))
+         (lib (expand-file-name "semmle/js/CommandInjectionQuery.qll" dir)))
+    (unwind-protect
+        (progn
+          (make-directory (file-name-directory lib) t)
+          (with-temp-file lib
+            (insert "import javascript\n"
+                    "module CommandInjectionConfig implements DataFlow::ConfigSig {\n"
+                    "  predicate isSource(DataFlow::Node n) { none() }\n"
+                    "  predicate isSink(DataFlow::Node n) { none() }\n"
+                    "  predicate isBarrier(DataFlow::Node n) { none() }\n"
+                    "}\n"
+                    "module CommandInjectionFlow = TaintTracking::Global<CommandInjectionConfig>;\n"))
+          (let ((candidates (codeql--explore-flow-candidates
+                             "import javascript\nimport semmle.js.CommandInjectionQuery\nimport CommandInjectionFlow::PathGraph\nselect 1\n"
+                             "/nonexistent/" (vector dir))))
+            (should (equal (mapcar #'car candidates) '("CommandInjectionFlow")))
+            (should (string-search "predicate isBarrier = CommandInjectionConfig::isBarrier/1;"
+                                   (codeql--explore-flow-query
+                                    "import semmle.js.CommandInjectionQuery\nselect 1\n"
+                                    (car candidates) '(:path "/a.js" :line 1 :column 1) nil 3)))))
+      (delete-directory dir t))))
+
+(ert-deftest codeql-test-results-path-graph-all ()
+  "With a prefix argument, the paths of all results are shown as one graph."
+  (with-temp-buffer
+    (insert (replace-regexp-in-string
+             "\\*\\* ≔ \\[js/sql\\] SQL ... \\[\\[codeql:/a/src/db.js::10:2\\]\\[db.js\\]\\]:10:2\n:PROPERTIES:\n:CODEQL_KIND: result\n:CODEQL_QUERY_KIND: problem\n"
+             (concat "** ≔ [js/sql] SQL ... [[codeql:/a/src/db.js::10:2][db.js]]:10:2\n"
+                     ":PROPERTIES:\n:CODEQL_KIND: result\n:CODEQL_QUERY_KIND: path-problem\n:END:\n"
+                     "*** Path #0\n"
+                     "   1. src [[codeql:/a/src/db.js::7:1][req.query]]      [[codeql:/a/src/db.js::7:1][db.js]]:7:1\n"
+                     "   2. snk [[codeql:/a/src/db.js::10:2][query]]         [[codeql:/a/src/db.js::10:2][db.js]]:10:2\n"
+                     ":PROPERTIES:\n:CODEQL_KIND: x\n")
+             codeql-test--paths-results t t))
+    (codeql-results-mode)
+    (let (shown)
+      (cl-letf (((symbol-function 'codeql--show-graph)
+                 (lambda (dot-path nodes &rest _)
+                   (setq shown (list (with-temp-buffer
+                                       (insert-file-contents dot-path)
+                                       (buffer-string))
+                                     nodes dot-path))))
+                ((symbol-function 'get-buffer) (lambda (_) nil)))
+        (goto-char (point-min))
+        (codeql-results-path-graph '(4))
+        ;; both results' paths, joined at req.query
+        (should (= (length (nth 1 shown)) 5))
+        (should (string-match-p "0 -> 4;" (car shown)))
+        (should (string-match-p "-all\\.dot\\'" (nth 2 shown)))
+        ;; without, point must be on a result
+        (should-error (codeql-results-path-graph) :type 'user-error)))))
+
 (provide 'emacs-codeql-test)
 ;;; emacs-codeql-test.el ends here
