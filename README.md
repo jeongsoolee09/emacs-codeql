@@ -15,7 +15,7 @@ The motto above is also the direction of the package. Writing a query raises que
 - **Why is this a result?** Alerts, related locations and path steps can be stepped through and opened in the source archive, and path graphs show where paths part and join.
 - **What does CodeQL see in the code?** [AST graphs](#graph-results-and-the-cfg-viewer) follow point in the source, and AST and CFG graphs show the source of the selected node.
 - **What changed?** Saving marks the changed and new blocks of the x-ray, each run is compared with the last, and two runs' results can be compared.
-- **Why didn't that work?** A command says what is missing, like a query server or a database, rather than failing silently, and names the key that fixes it. A run without results names the query, or the quick-evaluated code, and the database; an x-ray jump that can't move says why (no run yet, a cached run, a failed compile); a source archive that can't be listed or extracted says what's missing; results whose query buffer was killed say how to reload them. It also warns before a result set gets too large to render.
+- **Why didn't that work?** A command says what is missing, like a query server or a database, rather than failing silently, and names the key that fixes it. A run without results names the query, or the quick-evaluated code, and the database; an x-ray jump that can't move says why (no run yet, a cached run, a failed compile); a source archive that can't be listed or extracted says what's missing; results whose query buffer was killed say how to reload them. It also warns before a result set gets too large to render, and before a slow sort or filter, without blocking Emacs.
 
 New features, and features ported from elsewhere, should remove a guess and show the answer where the user already is.
 
@@ -666,6 +666,7 @@ Raw (table) result sets with more tuples than `codeql-max-raw-results` (default:
 | `C-c C-w` | `codeql-results-filter`             |
 | `C-c C-v` | `codeql-results-project`            |
 | `C-c C-k` | `codeql-results-reset`              |
+| `C-c C-y` | `codeql-results-proceed`            |
 | `C-c C-r` | `codeql-results-select-result-set`  |
 
 These commands work like `ORDER BY`, `WHERE` and `SELECT` on the whole result set, not just the current page, and they combine: rows are sorted, then filtered, then only the chosen columns are shown. The header line and the results footer show the current sort, filter and columns.
@@ -675,7 +676,7 @@ These commands work like `ORDER BY`, `WHERE` and `SELECT` on the whole result se
 - `codeql-results-project` shows only the columns you choose, in that order. Filters may still use the hidden columns. `all columns`, the default, shows all of them.
 - `codeql-results-reset` goes back to all rows and columns in the original order.
 
-Sorting and filtering result sets of more than `codeql-results-large-threshold` rows (default: 50000) asks for confirmation first, as they may take a while and a lot of memory. Set it to `nil` to never ask.
+Sorting and filtering result sets of more than `codeql-results-large-threshold` rows (default: 50000) waits for you first, as they may take a while and a lot of memory: the echo area and the header line say what it would cost, and `codeql-results-proceed` (`C-c C-y`) goes ahead. It doesn't prompt in the minibuffer, so Emacs keeps serving everything else meanwhile, e.g. `emacsclient` calls. Set it to `nil` to never wait, e.g. let-bound around scripted sorts.
 
 Queries can produce more than one result set, e.g. through `query predicate` declarations. The `#select` result set is shown by default, and `codeql-results-select-result-set` switches to another one.
 

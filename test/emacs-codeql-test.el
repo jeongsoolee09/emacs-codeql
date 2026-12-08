@@ -932,36 +932,41 @@ other CLI commands, as lists of their arguments."
                    "Not a CodeQL raw results buffer"))))
 
 (ert-deftest codeql-test-raw-large-confirm ()
-  "Sorting or filtering large result sets asks for confirmation first."
-  (let (asked answer)
+  "Sorting or filtering large result sets waits for a key, without prompting."
+  (let (asked)
     (codeql-test--with-table
-        (((symbol-function 'y-or-n-p) (lambda (prompt) (push prompt asked) answer)))
+        (((symbol-function 'y-or-n-p) (lambda (prompt) (push prompt asked) t))
+         ((symbol-function 'yes-or-no-p) (lambda (prompt) (push prompt asked) t)))
       (let ((codeql-results-large-threshold 2))
-        (should-error (codeql-results-filter '((2 ">" "1"))) :type 'user-error)
+        (let ((said (cadr (should-error (codeql-results-filter '((2 ">" "1"))) :type 'user-error))))
+          (should (string-match-p "has 3 rows: filtering decodes them all into memory" said))
+          (should (string-match-p "C-c C-y goes ahead" said)))
         (should (= decodes 0))
-        (should (string-match-p "has 3 rows: filtering decodes them all into memory"
-                                (car asked)))
-        (setq answer t)
-        (codeql-results-filter '((2 ">" "1")))
-        (should (= decodes 1))
-        ;; refining the filter reuses the decoded rows, without asking
-        (setq asked nil)
-        (codeql-results-filter '((2 ">" "5")))
         (should-not asked)
+        ;; the header line says what waits
+        (should (string-match-p "filtering decodes them all into memory: C-c C-y goes ahead"
+                                (codeql--raw-results-header-line)))
+        (codeql-results-proceed)
+        (should (= decodes 1))
+        (should (equal (plist-get codeql--raw-results-pagination :where) '((2 ">" "1"))))
+        (should-not codeql--raw-results-pending)
+        (should-not (string-match-p "goes ahead" (codeql--raw-results-header-line)))
+        (should-error (codeql-results-proceed) :type 'user-error)
+        ;; refining the filter reuses the decoded rows, without waiting
+        (codeql-results-filter '((2 ">" "5")))
         ;; and so does a filter after one no row met
         (should-error (codeql-results-filter '((1 "=" "nope"))) :type 'user-error)
         (codeql-results-filter '((1 "=" "bar")))
-        (should-not asked)
         (should (= decodes 1))
         ;; a new order needs sorting and decoding again
-        (codeql-results-sort '((2 . "asc")))
-        (should (string-match-p "sorting them may take a while, and filtering" (car asked)))
-        ;; projections don't
-        (setq asked nil)
+        (should (string-match-p "sorting them may take a while, and filtering"
+                                (cadr (should-error (codeql-results-sort '((2 . "asc")))
+                                                    :type 'user-error))))
+        ;; another operation drops the waiting one
         (codeql-results-project '(1))
+        (should-not codeql--raw-results-pending)
         (should-not asked))
       (let ((codeql-results-large-threshold nil))
-        (setq answer nil)
         (codeql-results-sort '((1 . "asc")))
         (should (equal (plist-get codeql--raw-results-pagination :sort) '((1 . "asc"))))))))
 

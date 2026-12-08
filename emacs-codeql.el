@@ -3235,8 +3235,27 @@ A hit marks PAGE as most recently used."
                                    total-rows (plist-get pagination :source-rows))
                          total-rows)))))))
 
+(defvar-local codeql--raw-results-pending nil
+  "A table operation on large results waiting to go ahead, or nil.
+A cons of a function doing it and a notice saying what it costs, see
+`codeql-results-proceed'.")
+
 (defun codeql--raw-results-header-line ()
-  "Return a header line describing the current results page."
+  "Return a header line describing the current results page.
+A sort or filter waiting for `codeql-results-proceed' comes first."
+  (let ((line (codeql--raw-results-page-header-line)))
+    (if codeql--raw-results-pending
+        (concat " "
+                (propertize (replace-regexp-in-string
+                             "%" "%%" (cdr codeql--raw-results-pending) t t)
+                            'face 'warning)
+                (substitute-command-keys
+                 ": \\<codeql-results-pagination-mode-map>\\[codeql-results-proceed] goes ahead  |")
+                line)
+      line)))
+
+(defun codeql--raw-results-page-header-line ()
+  "Return the part of the header line describing the current results page."
   (when codeql--raw-results-pagination
     (let* ((pagination codeql--raw-results-pagination)
            (page (plist-get pagination :page))
@@ -3717,13 +3736,30 @@ The sort, filter and columns of the previous result set don't carry over."
       (setq result (plist-put result (pop ops) (pop ops))))
     result))
 
-(defun codeql--raw-results-confirm-large (state ops)
-  "Ask whether to apply OPS to the results of STATE if they are large.
+(defvar codeql--raw-results-confirmed nil
+  "Non-nil while `codeql-results-proceed' does a waiting operation.")
+
+(defun codeql-results-proceed ()
+  "Go ahead with the sort or filter of large results that waits for it.
+Sorting or filtering a result set of more than
+`codeql-results-large-threshold' rows waits for this, rather than asking
+in the minibuffer, which would keep Emacs from serving anything else."
+  (interactive)
+  (let ((pending (or codeql--raw-results-pending
+                     (user-error "No sort or filter of these results waits to go ahead"))))
+    (setq codeql--raw-results-pending nil)
+    (let ((codeql--raw-results-confirmed t))
+      (funcall (car pending)))))
+
+(defun codeql--raw-results-confirm-large (state ops &optional again)
+  "Hold back OPS on the results of STATE if they are large.
 
 Sorting in an order there is no sorted copy of yet, and decoding all
 rows for a filter, is slow and takes memory for result sets of more than
-`codeql-results-large-threshold' rows.  Signal a user error unless the
-user confirms."
+`codeql-results-large-threshold' rows.  Then AGAIN, a function doing the
+operation once more, waits for `codeql-results-proceed', the header line
+says so, and a user error says what it costs.  This doesn't prompt, so
+it never blocks Emacs, e.g. for emacsclient."
   (let* ((rows (or (plist-get state :source-rows) (plist-get state :total-rows) 0))
          (name (plist-get state :result-set))
          (source (plist-get state :source-bqrs-path))
@@ -3738,21 +3774,30 @@ user confirms."
                         (not (codeql--raw-results-decoded-p
                               (plist-get state :decoded) decode-path name)))))
     (when (and codeql-results-large-threshold
+               (not codeql--raw-results-confirmed)
                (> rows codeql-results-large-threshold)
-               (or sorting decoding)
-               (not (y-or-n-p
-                     (format "Result set %s has %d rows: %s.  Continue? "
-                             (plist-get state :result-set) rows
-                             (mapconcat #'identity
-                                        (delq nil (list (and sorting "sorting them may take a while")
-                                                        (and decoding "filtering decodes them all into memory")))
-                                        ", and ")))))
-      (user-error "Cancelled"))))
+               (or sorting decoding))
+      (let ((notice (format "Result set %s has %d rows: %s"
+                            name rows
+                            (mapconcat #'identity
+                                       (delq nil (list (and sorting "sorting them may take a while")
+                                                       (and decoding "filtering decodes them all into memory")))
+                                       ", and "))))
+        (setq codeql--raw-results-pending (and again (cons again notice)))
+        (force-mode-line-update)
+        (if again
+            (user-error "%s; %s goes ahead" notice
+                        (substitute-command-keys
+                         "\\<codeql-results-pagination-mode-map>\\[codeql-results-proceed]"))
+          (user-error "%s; set `codeql-results-large-threshold' higher to go ahead" notice))))))
 
-(defun codeql--raw-results-apply (ops)
-  "Show the current raw results with the table operations OPS."
+(defun codeql--raw-results-apply (ops &optional again)
+  "Show the current raw results with the table operations OPS.
+AGAIN does the operation once more, when it waits for
+`codeql-results-proceed', see `codeql--raw-results-confirm-large'."
   (let ((state (codeql--raw-results-state)))
-    (codeql--raw-results-confirm-large state ops)
+    (codeql--raw-results-confirm-large state ops again)
+    (setq codeql--raw-results-pending nil)
     (codeql--raw-results-redisplay (plist-get state :result-set) ops)))
 
 (defun codeql--raw-results-check-column (state column)
@@ -3853,7 +3898,8 @@ see `codeql-results-large-threshold'."
       (codeql--raw-results-check-column state (car key))
       (unless (member (cdr key) '("asc" "desc"))
         (user-error "Sort direction must be \"asc\" or \"desc\", not %s" (cdr key))))
-    (codeql--raw-results-apply (codeql--raw-results-ops state :sort keys))
+    (codeql--raw-results-apply (codeql--raw-results-ops state :sort keys)
+                               (lambda () (codeql-results-sort keys)))
     (message (if keys "Sorted results by %s." "Restored the original order.")
              (codeql--raw-results-sort-description codeql--raw-results-pagination))))
 
@@ -3910,7 +3956,8 @@ memory and asks for confirmation first when it is large, see
           (condition-case err
               (string-match-p value "")
             (invalid-regexp (user-error "Invalid regexp %S: %s" value (cadr err)))))))
-    (codeql--raw-results-apply (codeql--raw-results-ops state :where where))
+    (codeql--raw-results-apply (codeql--raw-results-ops state :where where)
+                               (lambda () (codeql-results-filter where)))
     (let ((state codeql--raw-results-pagination))
       (if where
           (message "Showing %s rows where %s." (codeql--raw-results-rows-description state)
@@ -3930,7 +3977,8 @@ COLUMNS is a list of 0-based columns.  When it is nil, show all columns."
       (codeql--raw-results-check-column state column))
     (when (equal columns (number-sequence 0 (1- count)))
       (setq columns nil))
-    (codeql--raw-results-apply (codeql--raw-results-ops state :projection columns))
+    (codeql--raw-results-apply (codeql--raw-results-ops state :projection columns)
+                               (lambda () (codeql-results-project columns)))
     (message (if columns "Showing columns %s." "Showing all columns.")
              (codeql--raw-results-projection-description codeql--raw-results-pagination))))
 
@@ -4037,6 +4085,7 @@ This needs the org-ql package."
     (define-key map (kbd "C-c C-w") #'codeql-results-filter)
     (define-key map (kbd "C-c C-v") #'codeql-results-project)
     (define-key map (kbd "C-c C-k") #'codeql-results-reset)
+    (define-key map (kbd "C-c C-y") #'codeql-results-proceed)
     map)
   "Keymap for `codeql-results-pagination-mode'.")
 
