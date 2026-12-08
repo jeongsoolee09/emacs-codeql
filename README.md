@@ -250,7 +250,7 @@ Select `i` (inherit) on the control panel of a buffer without a query server to 
 
 Restarting a server starts a new one with the same options, used by the same buffers, which keep their query history, and registers their database again.
 
-When a server you didn't stop goes away, e.g. the JVM runs out of memory or the process is killed, the echo area says so: how it ended (exit status or signal), the last line of its stderr and the buffer that holds the rest, and that `codeql-query-server-start` starts a new one. When a query fails, the server's own message is shown as is; without one, the message names the next step, e.g. more memory through `--ram` in `codeql-query-server-default-args` when the evaluator ran out of it, or upgrading the database when its dbscheme doesn't match the query's. The whole error goes to a buffer beside the query, `* codeql-run-error:QUERY *`, with what ran (the quick-evaluated code too), the database and the time, and what the error likely means: e.g. an extensional predicate "which has not been defined" is an extensible predicate without a model pack in the run, because a run compiles with the dependencies of the pack of the file, so a quick eval in a library pack lacks the model packs only a query pack depends on. A later run that completes marks it as history; a canceled run doesn't open it.
+When a server you didn't stop goes away, e.g. the JVM runs out of memory or the process is killed, the echo area says so: how it ended (exit status or signal), the last line of its stderr and the buffer that holds the rest, and that `codeql-query-server-start` starts a new one. When a query fails, the server's own message is shown as is; without one, the message names the next step, e.g. more memory through `--ram` in `codeql-query-server-default-args` when the evaluator ran out of it, or upgrading the database when its dbscheme doesn't match the query's. The whole error goes to a buffer beside the query, `* codeql-run-error:QUERY *`, with what ran (the quick-evaluated code too), the database and the time, and what the error likely means: e.g. an extensional predicate "which has not been defined" is an extensible predicate without a model pack in the run, because a run compiles with the dependencies of the pack of the file, so a quick eval in a library pack lacks the model packs only a query pack depends on; `C-u e` quick evaluates with the model packs of a query pack you choose, see below. A later run that completes marks it as history; a canceled run doesn't open it.
 
 When [consult](https://github.com/minad/consult) is installed the picker uses it, and you can narrow to the current project with `p` or to other projects with `o`. With [embark](https://github.com/oantolin/embark), the candidates offer the actions in `codeql-query-server-map`, with the same keys.
 
@@ -265,6 +265,16 @@ If there is no active region, `emacs-codeql` will attempt to run the full query 
 The `e` (quick eval) command of `codeql-command-map`, `codeql-query-server-quick-eval`, always quick evaluates: the active region if there is one, and otherwise the predicate or expression at point, e.g. with point on the name of a predicate. The `n` (quick eval count) command, `codeql-query-server-quick-eval-count`, does the same but only counts the results, which is much faster for predicates with many tuples. The counts are shown as a table of the total number of tuples and the distinct values of each column. Quick evaluation counts need the `query-server2` query server.
 
 The `p` (quick eval predicate) command, `codeql-query-server-quick-eval-predicate`, quick evaluates the predicate enclosing point, so point can be anywhere in its parameters or body rather than on its name. In a class, the characteristic predicate and member predicates are evaluated the same way. Outside of any predicate, e.g. in the select clause, it runs the whole query instead. With an active region it behaves like `e`.
+
+#### Quick evaluation with the model packs of a query pack
+
+A run compiles with the dependencies of the pack that holds its file. So when you quick evaluate a predicate of a library pack, the data extensions (model packs) that only your query pack depends on don't apply, and extensible predicates have no rows: the run fails with "extensional predicate ... which has not been defined", or finds less than the query does. With a prefix argument, `C-u e`, `C-u p` and `C-u n` first ask for a query pack: the candidates are the query packs of the CodeQL workspace, or else beside the library pack. Quick evaluations in that library pack then also apply the model packs the query pack depends on, as a run of a query of that pack does. The choice holds for the whole library pack until Emacs exits; `codeql-quick-eval-set-query-pack` changes it, and choosing `none` goes back to the library's own dependencies. For a lasting default, set `codeql-quick-eval-query-pack` to the query pack's directory in the `.dir-locals.el` of the library pack (a relative directory is relative to the library pack's root):
+
+```elisp
+((ql-tree-sitter-mode . ((codeql-quick-eval-query-pack . "../queries"))))
+```
+
+The echo area says which model packs a quick evaluation runs with, and so do the `Query Pack` section of its `Query Source` (with the `CODEQL_QUERY_PACK` property) and the error buffer of a failed run. The model packs are the packs with `extensionTargets` that `codeql resolve extensions` finds for the query pack, resolved once when you choose the pack; choosing it again picks up new ones. This needs the `query-server2` query server.
 
 The query server reads the query from its file, so the query is saved before each run. If you decline saving (when `codeql--run-query-always-save` is nil), a run says it runs the saved query without your edits, and a quick evaluation is refused, since the code at the positions of the buffer may not be the code at those positions in the file.
 
@@ -301,6 +311,7 @@ Quick evaluation of the region at [[file:/path/to/query.ql::12][query.ql:12:5]]:
 #+begin_src ql -i
 from int x where x in [1 .. 5] select x
 #+end_src
+** Query Pack                  ← quick evaluations with a query pack's model packs
 * Results
 :PROPERTIES:
 :CODEQL_KIND: results

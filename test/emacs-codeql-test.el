@@ -4153,7 +4153,7 @@ As strings of their rows, texts and faces."
                     (should (string-match-p "/dbs/rust-db" text))
                     (should (string-match-p "my.lib.sinkModel is an extensible predicate" text))
                     (should (string-match-p "the pack my/lib" text))
-                    (should (string-match-p "Quick evaluate it from a query in a pack" text)))))
+                    (should (string-match-p "Quick evaluate it with the model packs of a query pack" text)))))
               ;; the next run completes: the failure is marked as history
               (setq server-error nil)
               (with-temp-file bqrs (insert "results"))
@@ -4173,3 +4173,145 @@ As strings of their rows, texts and faces."
               (should-not (get-buffer error-name))))
         (when (get-buffer error-name) (kill-buffer error-name))
         (delete-directory pack t)))))
+
+(defmacro codeql-test--with-pack-workspace (&rest body)
+  "Run BODY with `ws' bound to a CodeQL workspace of a library pack `lib',
+a model pack `models' for it, a query pack `queries' that depends on
+both, and a library `other' without data extensions of its own."
+  (declare (indent 0) (debug t))
+  `(let ((ws (file-name-as-directory (make-temp-file "codeql-test-ws" t)))
+         (codeql--quick-eval-query-packs (make-hash-table :test #'equal))
+         (codeql--extension-packs-cache (make-hash-table :test #'equal))
+         (codeql-quick-eval-query-pack nil))
+     (unwind-protect
+         (progn
+           (with-temp-file (expand-file-name "codeql-workspace.yml" ws)
+             (insert "provide:\n  - \"*/qlpack.yml\"\n"))
+           (dolist (pack '(("lib" . "name: qe/lib\nlibrary: true\n")
+                           ("models" . "name: qe/models\nlibrary: true\nextensionTargets:\n  qe/lib: \"*\"\n")
+                           ("other" . "name: qe/other\nlibrary: true\n")
+                           ("queries" . "name: qe/queries\ndependencies:\n  qe/lib: \"*\"\n")))
+             (make-directory (expand-file-name (car pack) ws))
+             (with-temp-file (expand-file-name "qlpack.yml" (expand-file-name (car pack) ws))
+               (insert (cdr pack))))
+           (with-temp-file (expand-file-name "lib/Lib.qll" ws)
+             (insert "extensible predicate mySink(string n);\npredicate sinks(string n) { mySink(n) }\n"))
+           ,@body)
+       (delete-directory ws t))))
+
+(defun codeql-test--resolve-extensions-json (ws)
+  "Return what `codeql resolve extensions' says of the query pack in WS."
+  (json-serialize
+   `(:models []
+     :data (,(intern (concat ":" ws "queries"))
+            [(:predicate "mySink" :file ,(concat ws "models/models/sinks.model.yml"))
+             (:predicate "sinkModel" :file ,(concat ws "other/ext/a.model.yml"))
+             (:predicate "mySink" :file ,(concat ws "models/models/more.model.yml"))])
+     :extensionPacks [])))
+
+(ert-deftest codeql-test-quick-eval-with-query-pack-model-packs ()
+  "A quick evaluation in a library pack applies the model packs of the chosen query pack."
+  (codeql-test--with-pack-workspace
+    (codeql-test--with-query-buffer
+      (let ((params nil)
+            (cli-calls 0)
+            (dir (make-temp-file "codeql-test-state" t))
+            (qll (expand-file-name "lib/Lib.qll" ws)))
+        (insert-file-contents qll)
+        (setq buffer-file-name qll
+              codeql--active-database "/dbs/js-db/"
+              codeql--completed-query-history (make-hash-table :test #'equal))
+        (search-forward "predicate sinks")
+        (backward-word)
+        (cl-letf (((symbol-function 'codeql--query-server-current-or-error) (lambda () 'server))
+                  ((symbol-function 'codeql--query-server-next-progress-id) (lambda () 1))
+                  ((symbol-function 'codeql--query-server-jsonrpc-register-request) #'ignore)
+                  ((symbol-function 'codeql--file-truename) #'identity)
+                  ((symbol-function 'codeql--resolve-query-paths) (lambda (&rest _) t))
+                  ((symbol-function 'codeql--query-info) #'ignore)
+                  ((symbol-function 'codeql--search-path) (lambda () ""))
+                  ((symbol-function 'codeql--cli-command-to-string)
+                   (lambda (args &rest _)
+                     (should (equal (car (last args)) (concat ws "queries")))
+                     (cl-incf cli-calls)
+                     (codeql-test--resolve-extensions-json ws)))
+                  ((symbol-function 'codeql--jsonrpc-async-request)
+                   (lambda (_connection _method request &rest _)
+                     (push (plist-get request :body) params)
+                     (list 1 nil))))
+          (let ((codeql-query-server "query-server2")
+                (codeql-evaluator-log nil)
+                (codeql-tmp-dir dir)
+                (codeql-results-dir dir)
+                (codeql--library-path ["/lib-path"]))
+            (unwind-protect
+                (progn
+                  ;; no query pack: only the dependencies of the library pack
+                  (codeql--query-server-run-query-from-path qll t)
+                  (should-not (plist-member (car params) :extensionPacks))
+                  (should (equal (plist-get (car params) :additionalPacks) ["/lib-path"]))
+                  ;; a query pack, relative to the library pack, as in .dir-locals.el
+                  (let ((codeql-quick-eval-query-pack "../queries"))
+                    (codeql--query-server-run-query-from-path qll t))
+                  (should (equal (plist-get (car params) :extensionPacks) ["qe/models"]))
+                  (should (equal (plist-get (car params) :additionalPacks)
+                                 (vector "/lib-path" (concat ws "models"))))
+                  ;; resolved once per query pack
+                  (let ((codeql-quick-eval-query-pack "../queries"))
+                    (let ((provenance (codeql--query-provenance qll t)))
+                      (codeql--query-server-run-query-from-path qll t nil nil nil provenance)))
+                  (should (= cli-calls 1))
+                  ;; chosen for the pack, overriding the option; `none' turns it off
+                  (codeql-quick-eval-set-query-pack (concat ws "queries/"))
+                  (should (= cli-calls 2))
+                  (codeql--query-server-run-query-from-path qll t)
+                  (should (equal (plist-get (car params) :extensionPacks) ["qe/models"]))
+                  (let ((codeql-quick-eval-query-pack "../queries"))
+                    (codeql-quick-eval-set-query-pack 'none)
+                    (codeql--query-server-run-query-from-path qll t))
+                  (should-not (plist-member (car params) :extensionPacks))
+                  ;; whole query runs are left alone
+                  (codeql-quick-eval-set-query-pack (concat ws "queries/"))
+                  (codeql--query-server-run-query-from-path qll nil)
+                  (should-not (plist-member (car params) :extensionPacks)))
+              (setq buffer-file-name nil)
+              (delete-directory dir t))))))))
+
+(ert-deftest codeql-test-quick-eval-query-pack-candidates ()
+  "Choosing a query pack offers the query packs of the workspace, not libraries."
+  (codeql-test--with-pack-workspace
+    (let ((candidates (codeql--query-pack-candidates (concat ws "lib/"))))
+      (should (equal (mapcar #'cdr candidates) (list (concat ws "queries/"))))
+      (should (string-match-p "\\`qe/queries +queries/\\'" (caar candidates))))
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (_prompt collection &rest _)
+                 (should (member "none: only the dependencies of this pack" collection))
+                 (car collection))))
+      (should (equal (codeql--read-quick-eval-query-pack (concat ws "lib/"))
+                     (concat ws "queries/"))))))
+
+(ert-deftest codeql-test-quick-eval-query-pack-shown ()
+  "What ran says which query pack's model packs applied, also when it failed."
+  (let ((provenance `(:kind quick-eval :path "/w/lib/Lib.qll" :source "sinks" :line 2 :column 11
+                      :pack-context (:root "/w/queries/" :name "qe/queries"
+                                     :extension-packs (("qe/models" . "/w/models"))))))
+    (let ((org (codeql--results-query-source-org (list :provenance provenance))))
+      (should (string-match-p ":CODEQL_QUERY_PACK: /w/queries/" org))
+      (should (string-match-p "\\*\\* Query Pack\nIt ran with the model packs of qe.*queries: qe.*models" org)))
+    (let ((hints (string-join
+                  (codeql--run-error-hints
+                   "The query depends on an extensional predicate mySink which has not been defined."
+                   "/w/lib/Lib.qll" t provenance)
+                  "\n")))
+      (should (string-match-p "also had the model packs of qe/queries: qe/models; none of them gives mySink rows"
+                              hints)))
+    (should (equal (codeql--pack-context-description
+                    '(:root "/w/q/" :name "qe/q" :extension-packs nil))
+                   "qe/q, which has no model packs"))
+    (should (string-match-p "used the query pack qe/q, which has no model packs"
+                            (string-join
+                             (codeql--run-error-hints
+                              "The query depends on an extensional predicate mySink which has not been defined."
+                              "/w/lib/Lib.qll" t
+                              '(:pack-context (:root "/w/q/" :name "qe/q" :extension-packs nil)))
+                             "\n")))))

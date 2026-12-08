@@ -2850,6 +2850,7 @@ See `codeql--results-context'."
         ("CODEQL_SESSION" . ,(and session (plist-get provenance :session)))
         ("CODEQL_QUERY" . ,path)
         ("CODEQL_DATABASE" . ,(plist-get context :database))
+        ("CODEQL_QUERY_PACK" . ,(plist-get (plist-get provenance :pack-context) :root))
         ,@(when mrva
             `(("CODEQL_MRVA_SESSION" . ,(plist-get provenance :session))
               ("CODEQL_MRVA_RUN" . ,(plist-get provenance :run))
@@ -2881,7 +2882,15 @@ See `codeql--results-context'."
                                         (format "%s:%s:%s" (file-name-nondirectory path)
                                                 line (or column 1))))
                     ""))
-          (codeql--org-src-block (or (plist-get provenance :source) "")))))
+          (codeql--org-src-block (or (plist-get provenance :source) ""))
+          (when-let ((pack-context (plist-get provenance :pack-context)))
+            (concat "** Query Pack\n"
+                    (format "It ran with %s, see %s.\n"
+                            (codeql--org-text (codeql--pack-context-description pack-context))
+                            (codeql--org-file-link
+                             (or (codeql--pack-spec (plist-get pack-context :root))
+                                 (plist-get pack-context :root))
+                             nil (plist-get pack-context :name))))))))
      (when mrva
        (concat
         "** Submitted Query\n"
@@ -9126,9 +9135,10 @@ a stale one."
       (when (re-search-forward "^name:[ \t]*\"?\\([^\"\n#]+?\\)\"?[ \t]*$" nil t)
         (match-string 1)))))
 
-(defun codeql--run-error-hints (message query-path quick-eval)
+(defun codeql--run-error-hints (message query-path quick-eval &optional provenance)
   "Return what the error MESSAGE of a run of QUERY-PATH likely means, as lines.
-QUICK-EVAL is non-nil for a quick evaluation."
+QUICK-EVAL is non-nil for a quick evaluation, and PROVENANCE describes
+what ran, see `codeql--query-provenance'."
   (let ((hints nil))
     (when (string-match "extensional predicate \\([^ \n]+\\) which has not been defined"
                         message)
@@ -9141,10 +9151,21 @@ QUICK-EVAL is non-nil for a quick evaluation."
                       (if pack (format "the pack %s" pack) "the pack")
                       (if query-path (file-name-nondirectory query-path) "the query"))
               hints)
-        (push (if quick-eval
-                  "Quick evaluate it from a query in a pack that depends on the model pack, or add the model pack to this pack's dependencies."
-                "Add the model pack to this pack's dependencies.")
-              hints)))
+        (let ((pack-context (plist-get provenance :pack-context)))
+          (cond
+           ((and quick-eval pack-context)
+            (push (if (plist-get pack-context :extension-packs)
+                      (format "This quick evaluation also had %s; none of them gives %s rows. Choose another query pack with %s."
+                              (codeql--pack-context-description pack-context) predicate
+                              (codeql--quick-eval-choose-pack-key))
+                    (format "This quick evaluation used the query pack %s, which has no model packs. Choose another query pack with %s."
+                            (plist-get pack-context :name) (codeql--quick-eval-choose-pack-key)))
+                  hints))
+           (quick-eval
+            (push (format "Quick evaluate it with the model packs of a query pack that depends on the model pack: %s chooses the pack (see `codeql-quick-eval-query-pack'). Or add the model pack to this pack's dependencies."
+                          (codeql--quick-eval-choose-pack-key))
+                  hints))
+           (t (push "Add the model pack to this pack's dependencies." hints))))))
     (nreverse hints)))
 
 (defun codeql--query-run-show-error (outcome)
@@ -9160,7 +9181,11 @@ which a canceled run doesn't open."
         (message "%s" text)
       (let ((buffer (get-buffer-create (codeql--run-error-buffer-name query-path)))
             (db-path (plist-get outcome :db-path))
-            (hints (codeql--run-error-hints text query-path (plist-get outcome :quick-eval))))
+            (hints (with-current-buffer (if (buffer-live-p (plist-get outcome :buffer))
+                                             (plist-get outcome :buffer)
+                                           (current-buffer))
+                     (codeql--run-error-hints text query-path (plist-get outcome :quick-eval)
+                                              (plist-get outcome :provenance)))))
         (with-current-buffer buffer
           (let ((inhibit-read-only t))
             (erase-buffer)
@@ -9175,6 +9200,8 @@ which a canceled run doesn't open."
                               (truncate-string-to-width
                                (replace-regexp-in-string "[ \t\n]+" " " (string-trim source))
                                70 nil nil "..."))))
+            (when-let ((pack-context (plist-get (plist-get outcome :provenance) :pack-context)))
+              (insert (format "With:     %s\n" (codeql--pack-context-description pack-context))))
             (insert (format "Query:    %s\n" (abbreviate-file-name query-path)))
             (insert (format "Database: %s\n" (if db-path (abbreviate-file-name db-path) "?")))
             (insert (format "At:       %s\n\n" (format-time-string "%F %T")))
@@ -9333,7 +9360,10 @@ HANDLER receives the outcome, see `codeql--query-result-handler'."
                   :stopOnError :json-false
                   :useSequenceHint :json-false)
                  :progressId ,(codeql--query-server-next-progress-id))))
-          (message "Running query ...")
+          (message (if (plist-get provenance :pack-context)
+                       "Running query (the legacy query server ignores the model packs of %s) ..."
+                     "Running query ...")
+                   (plist-get (plist-get provenance :pack-context) :name))
           (cl-multiple-value-bind (id _timer)
               (codeql--jsonrpc-async-request
                (codeql--query-server-current-or-error)
@@ -9358,11 +9388,17 @@ HANDLER receives the outcome, see `codeql--query-result-handler'."
                 (codeql--query-target query-path quick-eval))
                (log-path (when codeql-evaluator-log
                            (concat (file-name-sans-extension bqrs-path) ".evaluator-log.jsonl")))
+               (pack-context (plist-get provenance :pack-context))
+               (extension-packs (plist-get pack-context :extension-packs))
                (run-query-params
                 `(:body
                   (;; align
                    :db ,(codeql--file-truename codeql--active-database)
-                   :additionalPacks ,library-path
+                   :additionalPacks ,(if extension-packs
+                                         (vconcat library-path (mapcar #'cdr extension-packs))
+                                       library-path)
+                   ,@(when extension-packs
+                       (list :extensionPacks (vconcat (mapcar #'car extension-packs))))
                    :externalInputs ()
                    :singletonExternalInputs ,(or template-values '())
                    :outputPath ,(codeql--tramp-unwrap bqrs-path)
@@ -9374,7 +9410,9 @@ HANDLER receives the outcome, see `codeql--query-result-handler'."
                        (list :logPath (codeql--tramp-unwrap log-path)))
                    :target ,query-target)
                   :progressId ,(codeql--query-server-next-progress-id))))
-          (message "Running query ...")
+          (if pack-context
+              (message "Running query with %s ..." (codeql--pack-context-description pack-context))
+            (message "Running query ..."))
           (cl-multiple-value-bind (id _timer)
               (codeql--jsonrpc-async-request
                (codeql--query-server-current-or-error)
@@ -9553,6 +9591,9 @@ outcome, see `codeql--query-result-handler'."
          (provenance (or provenance (codeql--query-provenance query-path quick-eval))))
     (when codeql--query-run-cold
       (setq provenance (plist-put (copy-sequence provenance) :cold t)))
+    (when (and quick-eval (not (plist-member provenance :pack-context)))
+      (when-let ((context (codeql--quick-eval-pack-context query-path)))
+        (setq provenance (plist-put (copy-sequence provenance) :pack-context context))))
     ;; request a query compilation, its success callback will then request a query run
     (codeql--query-server-request-compile-and-run
      (current-buffer)
@@ -9679,11 +9720,217 @@ another cold run.  The run is marked cold in the hotspots and the x-ray."
                  (mark-active nil))
              (codeql-query-server-run-query))))))))
 
-(defun codeql-query-server-quick-eval ()
+;; Quick evaluation in the context of a query pack
+
+(defcustom codeql-quick-eval-query-pack nil
+  "Query pack whose model packs apply to quick evaluations in other packs.
+
+A run compiles with the dependencies of the pack that holds its file.
+In a library pack, the data extensions (model packs) that only a query
+pack depends on don't apply then, and extensible predicates have no
+rows.  When this is the root directory of a query pack, quick
+evaluations in other packs also use the model packs that this query
+pack depends on.  A relative directory is relative to the root of the
+pack of the file.  Set it in the .dir-locals.el of a library pack, or
+per pack with `codeql-quick-eval-set-query-pack', which a prefix
+argument to the quick evaluation commands calls first."
+  :type '(choice (const :tag "None" nil) directory)
+  :safe #'string-or-null-p
+  :group 'emacs-codeql)
+
+(defvar codeql--quick-eval-query-packs (make-hash-table :test #'equal)
+  "The query pack root chosen per pack root, or `none'.
+See `codeql-quick-eval-set-query-pack'.")
+
+(defvar codeql--extension-packs-cache (make-hash-table :test #'equal)
+  "The model packs of query pack roots, see `codeql--extension-packs'.")
+
+(defun codeql--pack-root (file)
+  "Return the root directory of the QL pack holding FILE, or nil."
+  (when-let ((root (and file (codeql--find-project-root file))))
+    (file-name-as-directory (expand-file-name root))))
+
+(defun codeql--pack-spec (root)
+  "Return the pack spec file in ROOT, or nil."
+  (seq-find #'file-readable-p
+            (list (expand-file-name "qlpack.yml" root)
+                  (expand-file-name "codeql-pack.yml" root))))
+
+(defun codeql--pack-spec-matches-p (root regexp)
+  "Return non-nil when the pack spec in ROOT has a line matching REGEXP."
+  (when-let ((spec (codeql--pack-spec root)))
+    (with-temp-buffer
+      (insert-file-contents spec)
+      (re-search-forward regexp nil t))))
+
+(defun codeql--quick-eval-query-pack (query-path)
+  "Return the root of the query pack whose model packs QUERY-PATH uses, or nil.
+See `codeql-quick-eval-query-pack'."
+  (let* ((root (codeql--pack-root query-path))
+         (chosen (and root (gethash root codeql--quick-eval-query-packs)))
+         (pack (cond ((eq chosen 'none) nil)
+                     (chosen)
+                     (codeql-quick-eval-query-pack
+                      (file-name-as-directory
+                       (expand-file-name codeql-quick-eval-query-pack
+                                         (or root default-directory)))))))
+    (unless (equal pack root)
+      pack)))
+
+(defun codeql--extension-packs-from-json (json)
+  "Return the model packs, as (NAME . ROOT), of the data extensions in JSON.
+JSON is the output of `codeql resolve extensions'.  Model packs are
+the packs with `extensionTargets'; the data extensions of a pack for
+itself, e.g. of the standard libraries, apply anyway."
+  (let ((roots nil))
+    (when-let ((data (plist-get (json-parse-string json :object-type 'plist
+                                                   :array-type 'list)
+                                :data)))
+      (cl-loop for (_pack files) on data by #'cddr
+               do (dolist (file files)
+                    (when-let ((root (codeql--pack-root
+                                      (codeql--tramp-wrap (plist-get file :file)))))
+                      (cl-pushnew root roots :test #'equal)))))
+    (cl-loop for root in (nreverse roots)
+             for name = (codeql--pack-name root)
+             when (and name (codeql--pack-spec-matches-p root "^extensionTargets:"))
+             collect (cons name (codeql--tramp-unwrap (directory-file-name root))))))
+
+(defun codeql--extension-packs (pack-root &optional refresh)
+  "Return the model packs, as (NAME . ROOT), that query pack PACK-ROOT uses.
+The CLI resolves them once per pack root, or again when REFRESH is
+non-nil."
+  (or (and (not refresh) (gethash pack-root codeql--extension-packs-cache))
+      (let* ((search-path (codeql--search-path))
+             (json (codeql--cli-command-to-string
+                    `("resolve" "extensions"
+                      ,@(unless (string-empty-p search-path)
+                          (list (format "--additional-packs=%s" search-path)))
+                      ,(codeql--tramp-unwrap (directory-file-name pack-root))))))
+        (unless json
+          (user-error "Could not resolve the data extensions of %s"
+                      (abbreviate-file-name pack-root)))
+        (puthash pack-root
+                 (or (condition-case nil
+                         (codeql--extension-packs-from-json json)
+                       (error (user-error "Could not read the data extensions of %s"
+                                          (abbreviate-file-name pack-root))))
+                     'none)
+                 codeql--extension-packs-cache)))
+  (let ((packs (gethash pack-root codeql--extension-packs-cache)))
+    (unless (eq packs 'none) packs)))
+
+(defun codeql--quick-eval-pack-context (query-path &optional refresh)
+  "Return the query pack context of quick evaluations of QUERY-PATH, or nil.
+It's a plist with the :root and :name of the query pack, and its
+:extension-packs, see `codeql--extension-packs' and REFRESH."
+  (when-let ((pack (codeql--quick-eval-query-pack query-path)))
+    (unless (codeql--pack-spec pack)
+      (user-error "No query pack in %s, see `codeql-quick-eval-query-pack'"
+                  (abbreviate-file-name pack)))
+    (list :root pack
+          :name (or (codeql--pack-name pack) (abbreviate-file-name pack))
+          :extension-packs (codeql--extension-packs pack refresh))))
+
+(defun codeql--pack-context-description (context)
+  "Describe the query pack CONTEXT of a quick evaluation."
+  (let ((packs (plist-get context :extension-packs)))
+    (if packs
+        (format "the model packs of %s: %s" (plist-get context :name)
+                (mapconcat #'car packs ", "))
+      (format "%s, which has no model packs" (plist-get context :name)))))
+
+(defun codeql--query-pack-candidates (root)
+  "Return the query packs near the pack ROOT, as (LABEL . PACK-ROOT).
+They are the packs, other than libraries, in the CodeQL workspace of
+ROOT, or else beside it, at most three directories down."
+  (let* ((top (file-name-as-directory
+               (expand-file-name
+                (or (locate-dominating-file root "codeql-workspace.yml")
+                    (file-name-directory (directory-file-name root))))))
+         (packs nil))
+    (cl-labels ((walk (dir depth)
+                  (when (codeql--pack-spec dir)
+                    (push (file-name-as-directory dir) packs))
+                  (when (< depth 3)
+                    (dolist (sub (directory-files dir t "\\`[^.]" t))
+                      (when (and (file-directory-p sub)
+                                 (not (member (file-name-nondirectory sub)
+                                              '("node_modules" "target" "build"))))
+                        (walk sub (1+ depth)))))))
+      (walk (directory-file-name top) 0))
+    (cl-loop for pack in (nreverse packs)
+             unless (or (equal pack root)
+                        (codeql--pack-spec-matches-p pack "^library:[ \t]*true"))
+             collect (cons (format "%s  %s" (or (codeql--pack-name pack) "?")
+                                   (file-relative-name pack top))
+                           pack))))
+
+(defun codeql--read-quick-eval-query-pack (root)
+  "Read a query pack for quick evaluations in the pack ROOT, or `none'."
+  (let* ((none "none: only the dependencies of this pack")
+         (other "another directory...")
+         (candidates (codeql--query-pack-candidates root))
+         (choice (completing-read
+                  (format "Quick evaluate in %s with the model packs of: "
+                          (or (codeql--pack-name root) (abbreviate-file-name root)))
+                  (append (mapcar #'car candidates) (list none other))
+                  nil t)))
+    (cond ((equal choice none) 'none)
+          ((equal choice other)
+           (file-name-as-directory
+            (expand-file-name (read-directory-name "Query pack directory: " root nil t))))
+          ((cdr (assoc choice candidates))))))
+
+(defun codeql-quick-eval-set-query-pack (pack)
+  "Quick evaluate in the pack of this file with the model packs of PACK.
+
+PACK is the root directory of a query pack, or `none'.  Quick
+evaluations in the pack of the current file then also apply the data
+extensions (model packs) that PACK depends on, as a run of a query of
+PACK does.  This overrides `codeql-quick-eval-query-pack' for the
+pack until Emacs exits.  Interactively, choose among the query packs
+of the CodeQL workspace."
+  (interactive
+   (let ((root (or (codeql--pack-root (buffer-file-name))
+                   (user-error "%s is not in a QL pack"
+                               (buffer-name)))))
+     (list (codeql--read-quick-eval-query-pack root))))
+  (let ((root (or (codeql--pack-root (buffer-file-name))
+                  (user-error "%s is not in a QL pack" (buffer-name)))))
+    (when (and (stringp pack) (not (codeql--pack-spec pack)))
+      (user-error "No QL pack in %s" (abbreviate-file-name pack)))
+    (puthash root (if (equal pack root) 'none pack) codeql--quick-eval-query-packs)
+    (let ((context (codeql--quick-eval-pack-context (buffer-file-name) t))
+          (name (or (codeql--pack-name root) (abbreviate-file-name root))))
+      (message "Quick evaluations in %s now use %s"
+               name
+               (if context
+                   (codeql--pack-context-description context)
+                 "only its own dependencies"))
+      context)))
+
+(defun codeql--quick-eval-choose-pack-key ()
+  "Describe the keys that choose the query pack of quick evaluations."
+  (let ((key (where-is-internal #'codeql-query-server-quick-eval nil t)))
+    (if key
+        (format "C-u %s" (key-description key))
+      "C-u M-x codeql-query-server-quick-eval")))
+
+(defun codeql--quick-eval-maybe-choose-pack (choose)
+  "Call `codeql-quick-eval-set-query-pack' interactively when CHOOSE is non-nil."
+  (when choose
+    (codeql--require-query-buffer)
+    (call-interactively #'codeql-quick-eval-set-query-pack)))
+
+(defun codeql-query-server-quick-eval (&optional choose-pack)
   "Quick evaluate the active region, or the predicate or expression at point.
 
-To evaluate a predicate, put point on its name."
-  (interactive)
+To evaluate a predicate, put point on its name.  With a prefix argument
+CHOOSE-PACK, first choose the query pack whose model packs apply, see
+`codeql-quick-eval-set-query-pack'."
+  (interactive "P")
+  (codeql--quick-eval-maybe-choose-pack choose-pack)
   (codeql-query-server-run-query t))
 
 (defun codeql--enclosing-predicate-name-position (&optional pos)
@@ -9716,14 +9963,17 @@ select clause, or when no QL syntax tree is available."
                when (eq type 'charpred)
                return (tsc-node-start-position (tsc-get-nth-named-child node 0)))))))
 
-(defun codeql-query-server-quick-eval-predicate ()
+(defun codeql-query-server-quick-eval-predicate (&optional choose-pack)
   "Quick evaluate the predicate enclosing point, or the active region.
 
 Unlike `codeql-query-server-quick-eval', point can be anywhere in the
 predicate, not just on its name.  Outside of any predicate, e.g. in the
-select clause, the whole query runs."
-  (interactive)
+select clause, the whole query runs.  With a prefix argument
+CHOOSE-PACK, first choose the query pack whose model packs apply, see
+`codeql-quick-eval-set-query-pack'."
+  (interactive "P")
   (codeql--require-query-buffer)
+  (codeql--quick-eval-maybe-choose-pack choose-pack)
   (cond ((use-region-p)
          (codeql-query-server-run-query t))
         ((codeql--enclosing-predicate-name-position)
@@ -9732,12 +9982,15 @@ select clause, the whole query runs."
          (message "Not in a predicate, running the whole query.")
          (codeql-query-server-run-query))))
 
-(defun codeql-query-server-quick-eval-count ()
+(defun codeql-query-server-quick-eval-count (&optional choose-pack)
   "Count the results of quick evaluating the region or what is at point.
 
 This is faster than `codeql-query-server-quick-eval' for predicates
-with many results, as their tuples aren't decoded and rendered."
-  (interactive)
+with many results, as their tuples aren't decoded and rendered.  With a
+prefix argument CHOOSE-PACK, first choose the query pack whose model
+packs apply, see `codeql-quick-eval-set-query-pack'."
+  (interactive "P")
+  (codeql--quick-eval-maybe-choose-pack choose-pack)
   (codeql-query-server-run-query 'count))
 
 (defun codeql-query-history ()
