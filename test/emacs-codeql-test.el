@@ -4120,5 +4120,186 @@ As strings of their rows, texts and faces."
     (set-buffer-modified-p nil)
     (setq buffer-file-name nil)))
 
+;;; QL tests
+
+(defmacro codeql-test--with-ql-tests (&rest body)
+  "Run BODY in a workspace with a query pack and a test pack.
+`root' is its directory, and the CLI is a fake answering `test run'."
+  (declare (indent 0))
+  `(let* ((root (file-name-as-directory
+                 (file-truename (make-temp-file "codeql-qltests" t))))
+          (codeql-use-gh-codeql-extension-when-available nil)
+          (codeql-cli (expand-file-name "fake-codeql" root))
+          (codeql--cli-cache (make-hash-table :test #'equal)))
+     (unwind-protect
+         (cl-flet ((write (file text)
+                     (let ((file (expand-file-name file root)))
+                       (make-directory (file-name-directory file) t)
+                       (with-temp-file file (insert text))
+                       file)))
+           (write "codeql-workspace.yml" "provide:\n  - \"*/qlpack.yml\"\n")
+           (write "queries/qlpack.yml" "name: t/queries\n")
+           (write "queries/Funcs.ql" "select 1\n")
+           (write "queries/Other.ql" "select 2\n")
+           (write "tests/qlpack.yml" "name: t/tests\nextractor: javascript\n")
+           (write "tests/Funcs/Funcs.qlref" "Funcs.ql\n")
+           (write "tests/Funcs/Names.ql" "select 3\n")
+           (write "tests/Funcs/Names.expected" "| a |\n")
+           (write "tests/Funcs/test.js" "function a() {}\n")
+           ,@body)
+       (dolist (buffer (buffer-list))
+         (when (or (string-prefix-p "*codeql-tests" (buffer-name buffer))
+                   (string-prefix-p root (or (buffer-file-name buffer) "")))
+           (with-current-buffer buffer (set-buffer-modified-p nil))
+           (kill-buffer buffer)))
+       (delete-directory root t))))
+
+(defun codeql-test--fake-test-cli (root events &optional exit)
+  "Make the fake CLI in ROOT print the JSON EVENTS in pieces and EXIT.
+It writes its arguments to ROOT/args, and a Names.actual."
+  (let* ((json (concat "[\n"
+                       (mapconcat (lambda (e) (json-encode e)) events "\n,")
+                       "\n]\n"))
+         (half (/ (length json) 2)))
+    (with-temp-file (expand-file-name "out1" root) (insert (substring json 0 half)))
+    (with-temp-file (expand-file-name "out2" root) (insert (substring json half)))
+    (with-temp-file (expand-file-name "fake-codeql" root)
+      (insert "#!/bin/sh\n"
+              "cd " (shell-quote-argument root) "\n"
+              "printf '%s\\n' \"$@\" > args\n"
+              "printf '| b |\\n' > tests/Funcs/Names.actual\n"
+              "cat out1; sleep 0.2; cat out2\n"
+              "echo '1 tests failed' >&2\n"
+              (format "exit %d\n" (or exit 1))))
+    (set-file-modes (expand-file-name "fake-codeql" root) #o755)))
+
+(defun codeql-test--wait-tests (buffer)
+  "Wait for the test run of the report BUFFER to finish."
+  (with-timeout (20 (error "The test run did not finish"))
+    (while (plist-get (buffer-local-value 'codeql--test-state buffer) :process)
+      (accept-process-output nil 0.05))))
+
+(ert-deftest codeql-test-parse-test-events ()
+  "Test run events parse as they arrive, in pieces, skipping other text."
+  (let* ((stream (concat "[\n{\"type\":\"testStarted\",\"test\":\"/t/A.ql\"}\n"
+                         ",{\"type\":\"testCompleted\",\"test\":\"/t/A.ql\",\"pass\":false,"
+                         "\"diff\":[\"-a\",\"+b\"]}\n,{\"type\":\"testSta"))
+         (parsed (codeql--test-parse-events stream)))
+    (should (equal (mapcar (lambda (e) (plist-get e :type)) (car parsed))
+                   '("testStarted" "testCompleted")))
+    (should (equal (plist-get (cadr (car parsed)) :diff) '("-a" "+b")))
+    (should-not (plist-get (cadr (car parsed)) :pass))
+    (should (equal (string-trim-left (cdr parsed) "[\n,]+") "{\"type\":\"testSta"))
+    (let ((rest (codeql--test-parse-events
+                 (concat (cdr parsed) "rted\",\"test\":\"/t/B.ql\"}\nWarning: x\n]\n"))))
+      (should (equal (plist-get (car (car rest)) :test) "/t/B.ql"))
+      (should (equal (cdr rest) "")))))
+
+(ert-deftest codeql-test-test-targets ()
+  "The tests to run follow from the file: a test, its sibling, or the .qlref of a query."
+  (codeql-test--with-ql-tests
+    (let ((tests (expand-file-name "tests/" root)))
+      (with-current-buffer (find-file-noselect (expand-file-name "Funcs/Names.ql" tests))
+        (should (equal (codeql--test-targets)
+                       (list :targets (list (expand-file-name "Funcs/Names.ql" tests))
+                             :root tests))))
+      (with-current-buffer (find-file-noselect (expand-file-name "Funcs/Names.expected" tests))
+        (should (equal (plist-get (codeql--test-targets) :targets)
+                       (list (expand-file-name "Funcs/Names.ql" tests)))))
+      (with-current-buffer (find-file-noselect (expand-file-name "Funcs/test.js" tests))
+        (should (equal (plist-get (codeql--test-targets) :targets)
+                       (list (expand-file-name "Funcs/" tests)))))
+      (with-current-buffer (find-file-noselect (expand-file-name "queries/Funcs.ql" root))
+        (let ((spec (codeql--test-targets)))
+          (should (equal (plist-get spec :targets)
+                         (list (expand-file-name "Funcs/Funcs.qlref" tests))))
+          (should (equal (plist-get spec :query) (buffer-file-name)))))
+      (with-current-buffer (find-file-noselect (expand-file-name "queries/Other.ql" root))
+        (let ((err (should-error (codeql--test-targets) :type 'user-error)))
+          (should (string-match-p "No QL test refers to Other.ql: no .qlref"
+                                  (cadr err))))))))
+
+(ert-deftest codeql-test-test-run-report ()
+  "A test run reports its failures first, with messages, diffs and accepting."
+  (codeql-test--with-ql-tests
+    (let* ((tests (expand-file-name "tests/" root))
+           (names (expand-file-name "Funcs/Names.ql" tests))
+           (qlref (expand-file-name "Funcs/Funcs.qlref" tests)))
+      (codeql-test--fake-test-cli
+       root
+       `(((type . "testStarted") (test . ,qlref))
+         ((type . "testStarted") (test . ,names))
+         ((type . "testCompleted") (test . ,qlref) (pass . t)
+          (compilationMs . 5) (evaluationMs . 7))
+         ((type . "testCompleted") (test . ,names) (pass . :json-false)
+          (failureStage . "RESULT")
+          (messages . [((severity . "WARNING") (message . "unused variable")
+                        (position . ((fileName . ,names) (line . 1) (column . 8))))])
+          (expected . ,(expand-file-name "Funcs/Names.expected" tests))
+          (actual . ,(expand-file-name "Funcs/Names.actual" tests))
+          (diff . ["--- expected" "+++ actual" "@@ -1,1 +1,1 @@" "-| a |" "+| b |"]))))
+      (let ((report (with-current-buffer (find-file-noselect (expand-file-name "Funcs/test.js" tests))
+                      (codeql-test-run)
+                      (current-buffer))))
+        (should (equal (buffer-name report) "*codeql-tests: tests*"))
+        (codeql-test--wait-tests report)
+        (with-current-buffer report
+          (should (equal (with-temp-buffer
+                           (insert-file-contents (expand-file-name "args" root))
+                           (split-string (buffer-string) "\n" t))
+                         (list "test" "run" "--format=betterjson" "--threads=0" "--"
+                               (expand-file-name "Funcs/" tests))))
+          (let ((text (buffer-string)))
+            (should (string-match-p "1 failed, 1 passed in" text))
+            (should (string-match-p
+                     "FAIL  Funcs/Names.ql  results differ from Names.expected\n      Names.ql:1:8  warning: unused variable\n      --- expected\n      \\+\\+\\+ actual\n      @@ -1,1 \\+1,1 @@\n      -| a |\n      \\+| b |\n\nPASS  Funcs/Funcs.qlref"
+                     text)))
+          (goto-char (point-min))
+          (should (search-forward "-| a |" nil t))
+          (should (eq (get-text-property (match-beginning 0) 'face) 'diff-removed))
+          (goto-char (point-min))
+          (codeql-test-next)
+          (should (equal (get-text-property (point) 'codeql-test) names))
+          (search-forward "Names.ql:1:8")
+          (codeql-test-visit)
+          (should (equal (buffer-file-name) names))
+          (should (= (line-number-at-pos) 1))
+          (should (= (current-column) 7))
+          (set-buffer report)
+          (goto-char (point-min))
+          (codeql-test-next 2)
+          (should (equal (get-text-property (point) 'codeql-test) qlref))
+          (should-error (codeql-test-accept) :type 'user-error)
+          (codeql-test-previous)
+          (codeql-test-accept)
+          (should-not (file-exists-p (expand-file-name "Funcs/Names.actual" tests)))
+          (should (equal (with-temp-buffer
+                           (insert-file-contents (expand-file-name "Funcs/Names.expected" tests))
+                           (buffer-string))
+                         "| b |\n"))
+          (should (string-match-p "ACCEPTED  Funcs/Names.ql  its results are now Names.expected"
+                                  (buffer-string)))
+          (should-error (codeql-test-rerun-failed) :type 'user-error))))))
+
+(ert-deftest codeql-test-test-run-says-why ()
+  "A test run that can't start, or fails without results, says why in the report."
+  (codeql-test--with-ql-tests
+    (let ((names (expand-file-name "tests/Funcs/Names.ql" root)))
+      (let ((codeql-cli (expand-file-name "no-such-codeql" root)))
+        (with-current-buffer (find-file-noselect names)
+          (codeql-test-run))
+        (with-current-buffer "*codeql-tests: tests*"
+          (should (string-match-p "codeql test run failed for: Funcs/Names.ql" (buffer-string)))
+          (should (string-match-p "Could not run .*no-such-codeql" (buffer-string)))))
+      ;; the query buffer keeps the CLI it was opened with
+      (kill-buffer (get-file-buffer names))
+      (codeql-test--fake-test-cli root nil 2)
+      (with-current-buffer (find-file-noselect names)
+        (codeql-test-run))
+      (codeql-test--wait-tests (get-buffer "*codeql-tests: tests*"))
+      (with-current-buffer "*codeql-tests: tests*"
+        (should (string-match-p "codeql test run failed for: Funcs/Names.ql\n\n1 tests failed"
+                                (buffer-string)))))))
+
 (provide 'emacs-codeql-test)
 ;;; emacs-codeql-test.el ends here

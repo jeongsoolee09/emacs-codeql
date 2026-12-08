@@ -49,6 +49,7 @@ New features, and features ported from elsewhere, should remove a guess and show
 - A `codeql-doctor` health report of the setup
 - AST Viewer with xref backend support
 - Rendering of graph results with graphviz, and a CFG viewer
+- Running QL tests with a live report: why each failing test fails, its compiler messages and the diff of its results, with keys to accept, compare and rerun
 
 ## Requirements
 
@@ -578,6 +579,29 @@ The nodes are drawn with `codeql-graph-node-face` (bold) and the selected one, a
 
 There is AST xref support bound to `M->` in any database source file that also has an active AST viewer buffer open.
 
+### QL tests
+
+`codeql-test-run` (`u` in `codeql-command-map`, or `M-x codeql-test-run` from any buffer) runs [QL tests](https://docs.github.com/en/code-security/codeql-cli/using-the-advanced-functionality-of-the-codeql-cli/testing-custom-queries) with `codeql test run` and reports them in a `*codeql-tests: DIR*` buffer as they complete. Which tests it runs follows from where you are:
+
+- in a test pack (a pack naming the `extractor` of its test databases), the test of the current `.ql` or `.qlref` file, the test of an `.expected` or `.actual` file, or else the tests of the file's directory;
+- for a query of another pack, the tests whose `.qlref` refers to it, anywhere in the workspace of the query (the directory of its `codeql-workspace.yml`, or its repository). When none does, it says so;
+- in Dired, the marked tests and directories.
+
+With `C-u`, it reads the test or directory to run.
+
+The report lists the failing tests first and tells why each fails: it does not compile, it has no `.expected` file yet, or its results differ from it. Below come the compiler messages of the test, linking to their positions, and the diff of its expected and actual results. The header counts the passed and failed tests and, while running, the tests done. When the CLI can't run, or fails without a result, its error is shown in the report.
+
+| Key | |
+|-----|---|
+| `RET` | visit the compiler message, or the test, at point |
+| `n`/`p` | next/previous test |
+| `a` | accept the results of the test at point: its `.actual` file becomes its `.expected` file, as `codeql test accept` does |
+| `A` | accept the results of all failing tests |
+| `e` | compare the `.expected` and `.actual` files with ediff |
+| `r` (`g`) | run the tests again |
+| `f` | run only the failing tests again |
+| `C-c C-k` | stop the run |
+
 ### Query X-Ray
 
 `codeql-xray` (`x` in `codeql-command-map`) compiles the query with `codeql query compile --dump-dil --dump-ra` and shows beside it, like [Compiler Explorer](https://godbolt.org), the optimized DIL and RA of the predicates, classes and select clause of the query, without the ones of the libraries, in three columns: the query, its DIL and its RA. With `codeql-xray-layout` set to `single`, one column shows either dump, starting with `codeql-xray-kind`. Running `codeql-xray` again in the query buffer closes the x-ray.
@@ -646,6 +670,7 @@ It doesn't run anything. Queries are run with the commands of `codeql-command-ma
 | `R` | `codeql-repl` |
 | `E` | `codeql-repl-send-region` |
 | `x` | `codeql-xray` |
+| `u` | `codeql-test-run` |
 
 Commands that need a query server or a database fail with a message naming the command that sets it up.
 

@@ -11966,6 +11966,7 @@ database is missing."
     (define-key map "x" #'codeql-xray)
     (define-key map "H" #'codeql-query-hotspots)
     (define-key map "P" #'codeql-query-server-run-query-cold)
+    (define-key map "u" #'codeql-test-run)
     map)
   "Keymap of the commands that run queries in QL buffers.
 
@@ -11988,6 +11989,756 @@ That is, under `codeql-command-binding', or else M-x COMMAND."
     (if keys
         (concat codeql-command-binding " " (key-description keys))
       (format "M-x %s" command))))
+
+;;; QL tests
+
+;; `codeql test run' in a report: which tests pass, why the others fail,
+;; their compiler messages linking to their position and the diff of their
+;; results, as the tests complete, with keys to accept, compare and rerun.
+
+(defface codeql-test-pass
+  '((t :inherit success :weight bold))
+  "The PASS of a passing QL test."
+  :group 'emacs-codeql)
+
+(defface codeql-test-fail
+  '((t :inherit error :weight bold))
+  "The FAIL of a failing QL test."
+  :group 'emacs-codeql)
+
+(defface codeql-test-accepted
+  '((t :inherit warning :weight bold))
+  "A QL test whose results were accepted as the expected ones."
+  :group 'emacs-codeql)
+
+(declare-function dired-get-marked-files "dired")
+
+(defvar-local codeql--test-state nil
+  "The test run shown in this `codeql-test-mode' buffer, a plist.
+
+:targets the tests and test directories run, :root the directory the
+tests are named relative to, :query the query whose tests they are, if
+any, :dir the `default-directory' of the run, :command the CLI command,
+:process the running process, :pending its unparsed output, :started the
+tests started, :results the testCompleted events in the order they
+arrived, :problems other events telling of a failure, :accepted the
+tests whose results were accepted, :start the time it started, and,
+once done, :exit its exit status, :stderr its error output and :elapsed
+its seconds.")
+
+(defun codeql--test-set (key value)
+  "Set KEY of `codeql--test-state' to VALUE."
+  (setq codeql--test-state (plist-put codeql--test-state key value)))
+
+(defun codeql--test-parse-events (text)
+  "Parse the complete events at the start of TEXT, output of a test run.
+
+The output is a JSON array streamed one object at a time.  Return
+\(EVENTS . REST), REST being the text after them, not complete yet."
+  (with-temp-buffer
+    (insert text)
+    (goto-char (point-min))
+    (let ((events nil)
+          (done (point-min)))
+      (catch 'incomplete
+        (while (progn (skip-chars-forward "][, \t\r\n")
+                      (setq done (point))
+                      (not (eobp)))
+          (if (not (eq (char-after) ?{))
+              ;; not JSON, such as a line of a warning
+              (forward-line 1)
+            (condition-case nil
+                (push (json-parse-buffer :object-type 'plist
+                                         :array-type 'list
+                                         :null-object nil
+                                         :false-object nil)
+                      events)
+              (json-end-of-file (throw 'incomplete nil))
+              (json-error (forward-line 1))))
+          (setq done (point))))
+      (cons (nreverse events)
+            (buffer-substring-no-properties done (point-max))))))
+
+(defun codeql--test-pack-file (dir)
+  "Return the pack file of the QL pack holding DIR, or nil."
+  (when-let ((root (codeql--find-project-root dir)))
+    (seq-find #'file-exists-p
+              (list (expand-file-name "qlpack.yml" root)
+                    (expand-file-name "codeql-pack.yml" root)))))
+
+(defun codeql--test-pack-p (dir)
+  "Return the root of the QL test pack holding DIR, or nil.
+A test pack names the `extractor' of its test databases."
+  (when-let ((pack (codeql--test-pack-file dir)))
+    (with-temp-buffer
+      (insert-file-contents pack)
+      (and (re-search-forward "^extractor:" nil t)
+           (file-name-directory pack)))))
+
+(defun codeql--test-workspace (dir)
+  "Return the directory to look for the tests of a query in DIR in."
+  (or (locate-dominating-file dir "codeql-workspace.yml")
+      (locate-dominating-file dir ".git")
+      (when-let ((root (codeql--find-project-root dir)))
+        (file-name-directory (directory-file-name root)))
+      dir))
+
+(defun codeql--test-qlref-query (qlref)
+  "Return the query the QLREF file refers to, as written in it."
+  (with-temp-buffer
+    (insert-file-contents qlref)
+    (goto-char (point-min))
+    (if (re-search-forward "^query:[ \t]*\\(.+?\\)[ \t]*$" nil t)
+        (string-trim (match-string 1) "[\"']" "[\"']")
+      (string-trim (buffer-string)))))
+
+(defun codeql--test-qlrefs (query)
+  "Return the .qlref tests in the workspace of QUERY that refer to it."
+  (let* ((root (codeql--find-project-root query))
+         (relative (and root (file-relative-name query root)))
+         (skip (lambda (dir)
+                 (not (string-match-p
+                       "/\\(\\.git\\|node_modules\\|\\.codeql\\|[^/]*\\.testproj\\)\\'"
+                       dir)))))
+    (seq-filter
+     (lambda (qlref)
+       (let ((ref (codeql--test-qlref-query qlref)))
+         (and (not (string-empty-p ref))
+              (or (equal ref relative)
+                  (string-suffix-p (concat "/" ref) query)))))
+     (directory-files-recursively
+      (codeql--test-workspace (file-name-directory query))
+      "\\.qlref\\'" nil skip))))
+
+(defun codeql--test-sibling-test (file)
+  "Return the test whose .expected or .actual file is FILE, or nil."
+  (when (string-match-p "\\.\\(expected\\|actual\\)\\'" file)
+    (seq-find #'file-exists-p
+              (list (concat (file-name-sans-extension file) ".ql")
+                    (concat (file-name-sans-extension file) ".qlref")))))
+
+(defun codeql--test-targets ()
+  "Return the tests to run for the current buffer, a plist.
+
+:targets the tests or test directories, :root the directory to name
+them relative to and :query the query they test, if any.  Signal a
+`user-error' saying why when there are none."
+  (let ((file (and buffer-file-name (expand-file-name buffer-file-name))))
+    (cond
+     ((derived-mode-p 'dired-mode)
+      (let ((files (dired-get-marked-files)))
+        (list :targets files
+              :root (or (codeql--test-pack-p default-directory)
+                        default-directory))))
+     ((null file)
+      (if-let ((root (codeql--test-pack-p default-directory)))
+          (list :targets (list default-directory) :root root)
+        (user-error "No QL tests here: %s is in no test pack (a pack with an `extractor'); C-u M-x codeql-test-run picks the tests"
+                    (abbreviate-file-name default-directory))))
+     ((codeql--test-pack-p file)
+      (list :targets
+            (list (cond ((string-match-p "\\.ql\\(ref\\)?\\'" file) file)
+                        ((codeql--test-sibling-test file))
+                        (t (file-name-directory file))))
+            :root (codeql--test-pack-p file)))
+     ((not (codeql--find-project-root file))
+      (user-error "No QL tests for %s: it is in no QL pack; C-u M-x codeql-test-run picks the tests"
+                  (file-name-nondirectory file)))
+     (t
+      (let ((qlrefs (and (string-match-p "\\.ql\\'" file)
+                         (codeql--test-qlrefs file))))
+        (unless qlrefs
+          (user-error "No QL test refers to %s: no .qlref under %s names it; C-u M-x codeql-test-run picks the tests"
+                      (file-name-nondirectory file)
+                      (abbreviate-file-name
+                       (codeql--test-workspace (file-name-directory file)))))
+        (list :targets qlrefs
+              :root (codeql--test-workspace (file-name-directory file))
+              :query file))))))
+
+(defun codeql--test-local (file)
+  "Return FILE as the CLI sees it: a local name, its links resolved."
+  (file-local-name (file-truename file)))
+
+(defun codeql--test-file (file)
+  "Return the file name of FILE, a name the CLI gave, for Emacs."
+  (codeql--tramp-wrap file))
+
+(defun codeql--test-find-file (file)
+  "Return a buffer visiting FILE, a name the CLI gave, quietly.
+The CLI names files by their true names, which an open buffer may
+visit under another name."
+  (let ((find-file-suppress-same-file-warnings t))
+    (find-file-noselect (codeql--test-file file))))
+
+(defun codeql--test-name (file)
+  "Return the name of the test FILE, relative to the root of the run."
+  (let ((root (plist-get codeql--test-state :root)))
+    (if (and root (string-prefix-p root file))
+        (substring file (length root))
+      file)))
+
+(defvar codeql-test-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "RET") #'codeql-test-visit)
+    (define-key map (kbd "n") #'codeql-test-next)
+    (define-key map (kbd "p") #'codeql-test-previous)
+    (define-key map (kbd "a") #'codeql-test-accept)
+    (define-key map (kbd "A") #'codeql-test-accept-all)
+    (define-key map (kbd "e") #'codeql-test-ediff)
+    (define-key map (kbd "r") #'codeql-test-rerun)
+    (define-key map (kbd "f") #'codeql-test-rerun-failed)
+    (define-key map (kbd "C-c C-k") #'codeql-test-stop)
+    map)
+  "Keymap for `codeql-test-mode'.")
+
+(with-eval-after-load 'evil
+  (evil-define-key* '(normal motion) codeql-test-mode-map
+                    (kbd "RET") #'codeql-test-visit
+                    "n" #'codeql-test-next
+                    "p" #'codeql-test-previous
+                    "a" #'codeql-test-accept
+                    "A" #'codeql-test-accept-all
+                    "e" #'codeql-test-ediff
+                    "r" #'codeql-test-rerun
+                    "f" #'codeql-test-rerun-failed
+                    "q" #'quit-window))
+
+(define-derived-mode codeql-test-mode special-mode "CodeQL-Tests"
+  "Major mode for the report of a run of QL tests, see `codeql-test-run'.
+
+\\{codeql-test-mode-map}"
+  (setq-local revert-buffer-function (lambda (&rest _) (codeql-test-rerun)))
+  (setq-local truncate-lines t)
+  (add-hook 'kill-buffer-hook #'codeql--test-kill-process nil t))
+
+(defun codeql--test-kill-process ()
+  "Stop the test run of this report, if it is running."
+  (when-let ((process (plist-get codeql--test-state :process)))
+    (when (process-live-p process)
+      (process-put process 'codeql-stopped t)
+      (delete-process process))))
+
+(defun codeql--test-status (result)
+  "Return the status of the testCompleted RESULT: pass, fail or accepted."
+  (cond ((plist-get result :pass) 'pass)
+        ((member (plist-get result :test)
+                 (plist-get codeql--test-state :accepted))
+         'accepted)
+        (t 'fail)))
+
+(defun codeql--test-failures ()
+  "Return the failing tests of this report, not accepted yet."
+  (seq-filter (lambda (r) (eq (codeql--test-status r) 'fail))
+              (plist-get codeql--test-state :results)))
+
+(defun codeql--test-summary ()
+  "Return a line summing up the test run of this report."
+  (let* ((state codeql--test-state)
+         (results (plist-get state :results))
+         (count (lambda (status)
+                  (seq-count (lambda (r) (eq (codeql--test-status r) status))
+                             results)))
+         (failed (funcall count 'fail))
+         (passed (funcall count 'pass))
+         (accepted (funcall count 'accepted))
+         (counts (string-join
+                  (delq nil
+                        (list (and (> failed 0)
+                                   (propertize (format "%d failed" failed)
+                                               'face 'codeql-test-fail))
+                              (and (> accepted 0) (format "%d accepted" accepted))
+                              (format "%d passed" passed)))
+                  ", ")))
+    (if (plist-member state :exit)
+        (format "%s in %.1f s" counts (plist-get state :elapsed))
+      (format "running: %d of %d done (%s), %.0f s"
+              (length results)
+              (max (length results) (length (plist-get state :started)))
+              counts
+              (- (float-time) (plist-get state :start))))))
+
+(defun codeql--test-stage (result)
+  "Return what went wrong with the failing test RESULT."
+  (let ((stage (plist-get result :failureStage))
+        (expected (file-name-nondirectory (or (plist-get result :expected) ""))))
+    (pcase stage
+      ("COMPILATION" "does not compile")
+      ("EXTRACTION" "its test database could not be extracted")
+      ("RESULT"
+       (if (and (plist-get result :expected)
+                (not (file-exists-p (codeql--test-file
+                                     (plist-get result :expected)))))
+           (format "has no %s yet" expected)
+         (format "results differ from %s" expected)))
+      ((pred stringp) (format "fails at %s" (downcase stage)))
+      (_ "fails"))))
+
+(defun codeql--test-insert-diff (lines)
+  "Insert the diff LINES of a test, fontified."
+  (require 'diff-mode)
+  (dolist (line lines)
+    (insert "      "
+            (propertize line 'face
+                        (cond ((string-match-p "\\`\\(---\\|\\+\\+\\+\\)" line)
+                               'diff-header)
+                              ((string-prefix-p "@@" line) 'diff-hunk-header)
+                              ((string-prefix-p "-" line) 'diff-removed)
+                              ((string-prefix-p "+" line) 'diff-added)
+                              (t 'diff-context)))
+            "\n")))
+
+(defun codeql--test-visit-position (file line column)
+  "Visit FILE, a name the CLI gave, at LINE and COLUMN in another window."
+  (let ((buffer (codeql--test-find-file file)))
+    (pop-to-buffer buffer '(nil (inhibit-same-window . t)))
+    (goto-char (point-min))
+    (forward-line (1- (or line 1)))
+    (forward-char (min (max 0 (1- (or column 1)))
+                       (- (line-end-position) (point))))))
+
+(defun codeql--test-insert-message (message)
+  "Insert the compiler MESSAGE of a test, linking to its position."
+  (let* ((position (plist-get message :position))
+         (file (plist-get position :fileName))
+         (line (plist-get position :line))
+         (column (plist-get position :column))
+         (dir (plist-get codeql--test-state :dir)))
+    (insert "      ")
+    (when file
+      (insert-text-button
+       (format "%s:%s:%s" (file-name-nondirectory file) line column)
+       'action (lambda (_)
+                 (let ((default-directory dir))
+                   (codeql--test-visit-position file line column)))
+       'help-echo (format "Visit %s at line %s" file line)
+       'follow-link t)
+      (insert "  "))
+    (insert (propertize (downcase (or (plist-get message :severity) "error"))
+                        'face (if (equal (plist-get message :severity) "WARNING")
+                                  'warning
+                                'error))
+            ": " (or (plist-get message :message) "") "\n")))
+
+(defun codeql--test-insert-result (result)
+  "Insert the testCompleted RESULT."
+  (let ((start (point))
+        (status (codeql--test-status result))
+        (name (codeql--test-name (plist-get result :test))))
+    (pcase status
+      ('pass
+       (insert (propertize "PASS" 'face 'codeql-test-pass) "  " name
+               (propertize
+                (format "  compiled in %s ms, evaluated in %s ms"
+                        (or (plist-get result :compilationMs) "?")
+                        (or (plist-get result :evaluationMs) "?"))
+                'face 'shadow)
+               "\n"))
+      ('accepted
+       (insert (propertize "ACCEPTED" 'face 'codeql-test-accepted) "  " name
+               (propertize
+                (format "  its results are now %s"
+                        (file-name-nondirectory (plist-get result :expected)))
+                'face 'shadow)
+               "\n"))
+      (_
+       (insert (propertize "FAIL" 'face 'codeql-test-fail) "  " name "  "
+               (codeql--test-stage result) "\n")
+       (when-let ((description (plist-get result :failureDescription)))
+         (unless (and (equal (plist-get result :failureStage) "RESULT")
+                      (string-prefix-p "Cannot find" description))
+           (insert "      " (propertize description 'face 'shadow) "\n")))
+       (mapc #'codeql--test-insert-message (plist-get result :messages))
+       (codeql--test-insert-diff (plist-get result :diff))))
+    (put-text-property start (point) 'codeql-test (plist-get result :test))
+    (insert "\n")))
+
+(defun codeql--test-position (pos)
+  "Return where POS is, relative to the test it is in, to restore it."
+  (if-let ((test (get-text-property pos 'codeql-test)))
+      (list test (- pos (or (previous-single-property-change
+                             (1+ pos) 'codeql-test)
+                            (point-min))))
+    (list nil pos)))
+
+(defun codeql--test-restore (position)
+  "Return the point of POSITION, from `codeql--test-position'."
+  (pcase-let ((`(,test ,offset) position))
+    (let ((start (and test (text-property-any (point-min) (point-max)
+                                              'codeql-test test))))
+      (min (point-max)
+           (if test (+ (or start (point-min)) (if start offset 0)) offset)))))
+
+(defun codeql--test-render ()
+  "Render the test run of this report, keeping the tests at point."
+  (let* ((inhibit-read-only t)
+         (state codeql--test-state)
+         (windows (get-buffer-window-list nil nil t))
+         (here (codeql--test-position (point)))
+         (positions (mapcar (lambda (w)
+                              (cons w (codeql--test-position (window-point w))))
+                            windows))
+         (results (plist-get state :results))
+         (done (mapcar (lambda (r) (plist-get r :test)) results))
+         (running (seq-remove (lambda (test) (member test done))
+                              (plist-get state :started))))
+    (erase-buffer)
+    (insert (propertize "QL tests" 'face 'bold)
+            (if-let ((query (plist-get state :query)))
+                (format " of %s" (file-name-nondirectory query))
+              "")
+            " in " (abbreviate-file-name (plist-get state :root)) "\n"
+            (codeql--test-summary) "\n"
+            (propertize
+             "a accept  A accept all  e ediff  RET visit  n/p next/previous  r rerun  f rerun failed  C-c C-k stop"
+             'face 'shadow)
+            "\n\n")
+    (dolist (status '(fail accepted pass))
+      (dolist (result results)
+        (when (eq (codeql--test-status result) status)
+          (codeql--test-insert-result result))))
+    (dolist (test running)
+      (let ((start (point)))
+        (insert (propertize "...." 'face 'shadow) "  "
+                (codeql--test-name test)
+                (propertize "  running" 'face 'shadow) "\n")
+        (put-text-property start (point) 'codeql-test test)))
+    (dolist (problem (plist-get state :problems))
+      (insert (propertize (format "%s" (plist-get problem :type)) 'face 'error)
+              "  "
+              (codeql--test-name (or (plist-get problem :testDirectory) ""))
+              "\n")
+      (mapc #'codeql--test-insert-message (plist-get problem :messages)))
+    (when (and (plist-member state :exit) (null results))
+      (insert (propertize (if (eql 0 (plist-get state :exit))
+                              "No tests found in: "
+                            "codeql test run failed for: ")
+                          'face 'error)
+              (mapconcat #'codeql--test-name (plist-get state :targets) ", ")
+              "\n\n"))
+    (when-let ((stderr (plist-get state :stderr)))
+      ;; the CLI exits with 1 when tests fail, and with more on errors
+      (when (and (not (string-empty-p stderr))
+                 (or (null results)
+                     (not (memql (plist-get state :exit) '(0 1)))))
+        (insert stderr "\n")))
+    (goto-char (codeql--test-restore here))
+    (dolist (position positions)
+      (set-window-point (car position) (codeql--test-restore (cdr position))))))
+
+(defun codeql--test-output (buffer output)
+  "Handle the OUTPUT of the test run of the report BUFFER."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (pcase-let ((`(,events . ,rest)
+                   (codeql--test-parse-events
+                    (concat (plist-get codeql--test-state :pending) output))))
+        (codeql--test-set :pending rest)
+        (dolist (event events)
+          (pcase (plist-get event :type)
+            ("testStarted"
+             (codeql--test-set :started
+                               (append (plist-get codeql--test-state :started)
+                                       (list (plist-get event :test)))))
+            ("testCompleted"
+             (codeql--test-set :results
+                               (append (plist-get codeql--test-state :results)
+                                       (list event))))
+            ((and type (pred stringp) (guard (string-suffix-p "Failed" type)))
+             (codeql--test-set :problems
+                               (append (plist-get codeql--test-state :problems)
+                                       (list event))))))
+        (when events
+          (codeql--test-render))))))
+
+(defun codeql--test-finish (buffer process stderr)
+  "Finish the test run PROCESS of the report BUFFER, with STDERR its errors."
+  (let ((errors (if (buffer-live-p stderr)
+                    (with-current-buffer stderr
+                      (string-trim
+                       (replace-regexp-in-string
+                        "^Process codeql tests stderr .*\n?" "" (buffer-string))))
+                  "")))
+    (when-let ((stderr-process (and (buffer-live-p stderr)
+                                    (get-buffer-process stderr))))
+      (delete-process stderr-process))
+    (when (buffer-live-p stderr)
+      (kill-buffer stderr))
+    (when (and (buffer-live-p buffer)
+               (not (process-get process 'codeql-stopped)))
+      (with-current-buffer buffer
+        (when (eq process (plist-get codeql--test-state :process))
+          (codeql--test-set :process nil)
+          (codeql--test-set :exit (process-exit-status process))
+          (codeql--test-set :stderr errors)
+          (codeql--test-set :elapsed (- (float-time)
+                                        (plist-get codeql--test-state :start)))
+          (codeql--test-render)
+          (message "QL tests: %s (%s)"
+                   (substring-no-properties (codeql--test-summary))
+                   (buffer-name)))))))
+
+(defun codeql--test-start ()
+  "Start the test run of this report, as `codeql--test-state' describes."
+  (codeql--test-kill-process)
+  (let* ((buffer (current-buffer))
+         (state codeql--test-state)
+         (default-directory (plist-get state :dir))
+         (stderr (generate-new-buffer " *codeql tests stderr*")))
+    (dolist (key '(:exit :stderr :elapsed))
+      (cl-remf codeql--test-state key))
+    (dolist (key '(:started :results :problems :accepted))
+      (codeql--test-set key nil))
+    (codeql--test-set :pending "")
+    (codeql--test-set :start (float-time))
+    (condition-case err
+        (codeql--test-set
+         :process
+         (make-process
+          :name "codeql tests"
+          :buffer nil
+          :stderr stderr
+          :command (plist-get state :command)
+          :connection-type 'pipe
+          :noquery t
+          :file-handler t
+          :filter (lambda (_process output) (codeql--test-output buffer output))
+          :sentinel (lambda (process _event)
+                      (unless (process-live-p process)
+                        (codeql--test-finish buffer process stderr)))))
+      (error
+       (kill-buffer stderr)
+       (codeql--test-set :exit -1)
+       (codeql--test-set :elapsed 0)
+       (codeql--test-set
+        :stderr (format "Could not run %s: %s\nSet `codeql-cli' to the CodeQL CLI."
+                        (car (plist-get state :command))
+                        (error-message-string err)))))
+    (codeql--test-render)))
+
+(defun codeql--test-command (targets)
+  "Return the CLI command running the QL tests TARGETS, local file names."
+  (append (or (and (derived-mode-p 'ql-tree-sitter-mode) codeql--cli-buffer-local)
+              (codeql--cli-for-host))
+          (list "test" "run" "--format=betterjson" "--threads=0")
+          (and (derived-mode-p 'ql-tree-sitter-mode)
+               codeql--search-paths-buffer-local
+               (list (format "--additional-packs=%s" (codeql--search-path))))
+          (list "--")
+          targets))
+
+;;;###autoload
+(defun codeql-test-run (&optional ask)
+  "Run the QL tests of the current buffer and report how they go.
+
+In a test pack, the pack of a test database `extractor', that is the
+test of the current file, or the tests of its directory.  For a query of
+another pack, the tests that refer to it from a .qlref file in the same
+workspace.  In Dired, the marked tests and directories.  With prefix
+ASK, read the test or directory to run.
+
+The report lists the failing tests first, why they fail, their compiler
+messages and the diff of their results, as the tests complete.  There,
+\\<codeql-test-mode-map>\\[codeql-test-accept] accepts the results of the test at point, \\[codeql-test-ediff] compares
+them with the expected ones and \\[codeql-test-rerun-failed] reruns the failing tests."
+  (interactive "P")
+  (let* ((spec (if ask
+                   (let ((file (expand-file-name
+                                (read-file-name "Run QL tests (test or directory): "
+                                                nil nil t))))
+                     (list :targets (list file)
+                           :root (or (codeql--test-pack-p file)
+                                     (file-name-directory
+                                      (directory-file-name file)))))
+                 (codeql--test-targets)))
+         (root (file-name-as-directory
+                (codeql--test-local (plist-get spec :root))))
+         (targets (mapcar #'codeql--test-local (plist-get spec :targets)))
+         (command (codeql--test-command targets))
+         (dir default-directory)
+         (buffer (get-buffer-create
+                  (format "*codeql-tests: %s*"
+                          (file-name-nondirectory (directory-file-name root))))))
+    (with-current-buffer buffer
+      (unless (derived-mode-p 'codeql-test-mode)
+        (codeql-test-mode))
+      (setq default-directory dir)
+      (setq codeql--test-state
+            (list :targets targets :root root :query (plist-get spec :query)
+                  :dir dir :command command))
+      (codeql--test-start))
+    (pop-to-buffer buffer '(nil (inhibit-same-window . t)))
+    (message "Running %d QL test%s%s... (%s)"
+             (length targets)
+             (if (and (= (length targets) 1)
+                      (not (file-directory-p (codeql--test-file (car targets)))))
+                 ""
+               "s")
+             (if-let ((query (plist-get spec :query)))
+                 (format " of %s" (file-name-nondirectory query))
+               "")
+             (buffer-name buffer))))
+
+(defun codeql--test-report ()
+  "Signal a `user-error' unless in a report of QL tests."
+  (unless (and (derived-mode-p 'codeql-test-mode) codeql--test-state)
+    (user-error "Not in a report of QL tests: M-x codeql-test-run runs them")))
+
+(defun codeql-test-rerun ()
+  "Run the tests of this report again."
+  (interactive)
+  (codeql--test-report)
+  (codeql--test-start)
+  (message "Running the QL tests again..."))
+
+(defun codeql-test-rerun-failed ()
+  "Run the failing tests of this report again, and only those."
+  (interactive)
+  (codeql--test-report)
+  (let ((failures (mapcar (lambda (r) (plist-get r :test)) (codeql--test-failures))))
+    (unless failures
+      (user-error (if (plist-get codeql--test-state :process)
+                      "No test failed yet: the run is still going"
+                    "No test fails: r reruns them all")))
+    (let ((command (plist-get codeql--test-state :command)))
+      (codeql--test-set :targets failures)
+      (codeql--test-set :command
+                        (append (seq-take command (1+ (seq-position command "--")))
+                                failures)))
+    (codeql--test-start)
+    (message "Running the %d failing QL test%s again..."
+             (length failures) (if (cdr failures) "s" ""))))
+
+(defun codeql-test-stop ()
+  "Stop the test run of this report."
+  (interactive)
+  (codeql--test-report)
+  (unless (plist-get codeql--test-state :process)
+    (user-error "The tests are not running: r runs them again"))
+  (codeql--test-kill-process)
+  (codeql--test-set :process nil)
+  (codeql--test-set :exit -1)
+  (codeql--test-set :elapsed (- (float-time) (plist-get codeql--test-state :start)))
+  (codeql--test-render)
+  (message "Stopped the QL tests"))
+
+(defun codeql--test-result-at-point ()
+  "Return the testCompleted event of the test at point, or signal why not."
+  (codeql--test-report)
+  (let ((test (get-text-property (point) 'codeql-test)))
+    (unless test
+      (user-error "No test at point: n moves to the next one"))
+    (or (seq-find (lambda (r) (equal (plist-get r :test) test))
+                  (plist-get codeql--test-state :results))
+        (user-error "%s is still running" (codeql--test-name test)))))
+
+(defun codeql-test-next (&optional n)
+  "Move to the Nth next test of this report."
+  (interactive "p")
+  (dotimes (_ (abs (or n 1)))
+    (let ((pos (if (and n (< n 0))
+                   (previous-single-property-change
+                    (or (previous-single-property-change (1+ (point)) 'codeql-test)
+                        (point-min))
+                    'codeql-test)
+                 (next-single-property-change (point) 'codeql-test))))
+      (while (and pos (< pos (point-max))
+                  (not (get-text-property pos 'codeql-test)))
+        (setq pos (if (and n (< n 0))
+                      (previous-single-property-change pos 'codeql-test)
+                    (next-single-property-change pos 'codeql-test))))
+      (if (and pos (get-text-property pos 'codeql-test))
+          (goto-char pos)
+        (user-error "No %s test" (if (and n (< n 0)) "previous" "next"))))))
+
+(defun codeql-test-previous (&optional n)
+  "Move to the Nth previous test of this report."
+  (interactive "p")
+  (codeql-test-next (- (or n 1))))
+
+(defun codeql-test-visit ()
+  "Visit the compiler message or the test at point."
+  (interactive)
+  (codeql--test-report)
+  (if-let ((button (or (button-at (point))
+                       (let ((next (next-button (line-beginning-position))))
+                         (and next (<= (button-start next) (line-end-position))
+                              next)))))
+      (push-button (button-start button))
+    (let ((test (get-text-property (point) 'codeql-test)))
+      (unless test
+        (user-error "No test at point: n moves to the next one"))
+      (pop-to-buffer (codeql--test-find-file test)
+                     '(nil (inhibit-same-window . t))))))
+
+(defun codeql--test-accept (result)
+  "Accept the results of the failing test RESULT as the expected ones."
+  (let ((actual (codeql--test-file (plist-get result :actual)))
+        (expected (codeql--test-file (plist-get result :expected))))
+    (unless (and (plist-get result :actual) (file-exists-p actual))
+      (user-error "%s has no results to accept: it %s"
+                  (codeql--test-name (plist-get result :test))
+                  (codeql--test-stage result)))
+    (rename-file actual expected t)
+    (codeql--test-set :accepted (cons (plist-get result :test)
+                                      (plist-get codeql--test-state :accepted)))))
+
+(defun codeql-test-accept ()
+  "Accept the results of the failing test at point as its expected ones.
+That is, its .actual file becomes its .expected file, as with
+`codeql test accept'."
+  (interactive)
+  (let ((result (codeql--test-result-at-point)))
+    (pcase (codeql--test-status result)
+      ('pass (user-error "%s passes: nothing to accept"
+                         (codeql--test-name (plist-get result :test))))
+      ('accepted (user-error "%s was accepted already"
+                             (codeql--test-name (plist-get result :test)))))
+    (codeql--test-accept result)
+    (codeql--test-render)
+    (message "Accepted the results of %s as %s"
+             (codeql--test-name (plist-get result :test))
+             (file-name-nondirectory (plist-get result :expected)))))
+
+(defun codeql-test-accept-all ()
+  "Accept the results of all failing tests of this report."
+  (interactive)
+  (codeql--test-report)
+  (let ((failures (seq-filter
+                   (lambda (r)
+                     (and (plist-get r :actual)
+                          (file-exists-p (codeql--test-file (plist-get r :actual)))))
+                   (codeql--test-failures))))
+    (unless failures
+      (user-error "No failing test has results to accept"))
+    (when (or (not (called-interactively-p 'any))
+              (y-or-n-p (format "Accept the results of %d failing test%s? "
+                                (length failures)
+                                (if (cdr failures) "s" ""))))
+      (mapc #'codeql--test-accept failures)
+      (codeql--test-render)
+      (message "Accepted the results of %d test%s"
+               (length failures) (if (cdr failures) "s" "")))))
+
+(defun codeql-test-ediff ()
+  "Compare the expected results of the test at point with its actual ones."
+  (interactive)
+  (let* ((result (codeql--test-result-at-point))
+         (actual (and (plist-get result :actual)
+                      (codeql--test-file (plist-get result :actual))))
+         (expected (and (plist-get result :expected)
+                        (codeql--test-file (plist-get result :expected)))))
+    (cond ((not (and actual (file-exists-p actual)))
+           (user-error "%s has no actual results to compare: it %s"
+                       (codeql--test-name (plist-get result :test))
+                       (if (plist-get result :pass) "passes"
+                         (codeql--test-stage result))))
+          ((not (file-exists-p expected))
+           (pop-to-buffer (codeql--test-find-file (plist-get result :actual))
+                          '(nil (inhibit-same-window . t)))
+           (message "No %s yet to compare with: a accepts these results as it"
+                    (file-name-nondirectory expected)))
+          (t (ediff-files expected actual)))))
 
 ;;; Query x-ray
 
