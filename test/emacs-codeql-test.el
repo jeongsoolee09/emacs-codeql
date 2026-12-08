@@ -4120,5 +4120,62 @@ As strings of their rows, texts and faces."
     (set-buffer-modified-p nil)
     (setq buffer-file-name nil)))
 
+;;; CFGs of queries built on ViewCfgQuery, like Rust's
+
+(ert-deftest codeql-test-templated-queries-capitalized ()
+  "Templated queries are also looked for capitalized, like Rust's PrintCfg.ql."
+  (should (member "ide-contextual-queries/PrintCfg.ql"
+                  (codeql--templated-query-paths :rust "printCfg"))))
+
+(defconst codeql-test--edges-json
+  (concat "{\"columns\":[{\"name\":\"pred\",\"kind\":\"Entity\"},{\"name\":\"succ\",\"kind\":\"Entity\"},"
+          "{\"name\":\"attr\",\"kind\":\"String\"},{\"name\":\"val\",\"kind\":\"String\"}],"
+          "\"tuples\":["
+          "[{\"id\":7,\"label\":\"i < n\",\"url\":{\"uri\":\"file:///src/main.rs\",\"startLine\":4,\"startColumn\":11,\"endLine\":4,\"endColumn\":15}},"
+          "{\"id\":9,\"label\":\"total \\\"x\\\"\",\"url\":{\"uri\":\"file:///src/main.rs\",\"startLine\":5,\"startColumn\":1,\"endLine\":5,\"endColumn\":5}},"
+          "\"semmle.label\",\"true\"],"
+          "[{\"id\":7,\"label\":\"i < n\",\"url\":{\"uri\":\"file:///src/main.rs\",\"startLine\":4,\"startColumn\":11,\"endLine\":4,\"endColumn\":15}},"
+          "{\"id\":3,\"label\":\"exit\",\"url\":{\"uri\":\"file:///src/main.rs\",\"startLine\":1,\"startColumn\":1,\"endLine\":9,\"endColumn\":1}},"
+          "\"semmle.label\",\"false\"],"
+          "[{\"id\":9,\"label\":\"total \\\"x\\\"\",\"url\":{\"uri\":\"file:///src/main.rs\",\"startLine\":5,\"startColumn\":1,\"endLine\":5,\"endColumn\":5}},"
+          "{\"id\":3,\"label\":\"exit\",\"url\":{\"uri\":\"file:///src/main.rs\",\"startLine\":1,\"startColumn\":1,\"endLine\":9,\"endColumn\":1}},"
+          "\"semmle.label\",\"\"]]}")
+  "The edges result set of a CFG of the shared ViewCfgQuery, without nodes.")
+
+(ert-deftest codeql-test-graph-of-edges-only ()
+  "Graph results with edges and no nodes are drawn from their edges."
+  (codeql-test--with-query-buffer
+    (let* ((dir (make-temp-file "codeql-test-edges" t))
+           (bqrs (expand-file-name "r.bqrs" dir))
+           (shown nil))
+      (unwind-protect
+          (cl-letf (((symbol-function 'codeql--bqrs-info)
+                     (lambda (&rest _)
+                       '((result-sets . [((name . "mermaid") (rows . 1))
+                                         ((name . "edges") (rows . 3))])
+                         (compatible-query-kinds . ["Graph" "Table"]))))
+                    ((symbol-function 'codeql--bqrs-to-json)
+                     (lambda (_path _entities &optional result-set &rest _)
+                       (and (equal result-set "edges") codeql-test--edges-json)))
+                    ;; bqrs interpret fails: there are no nodes
+                    ((symbol-function 'codeql--cli-command-to-string) #'ignore)
+                    ((symbol-function 'codeql--source-link-prefix) (lambda () "/src"))
+                    ((symbol-function 'codeql--location-link-path)
+                     (lambda (url) (format "%s" url)))
+                    ((symbol-function 'codeql--show-graph)
+                     (lambda (dot nodes &rest _) (setq shown (list dot nodes)))))
+            (codeql-load-bqrs bqrs "/q/PrintCfg.ql" "/dbs/rust-db" "Print CFG" "graph"
+                              "rust/print-cfg" (current-buffer))
+            (should shown)
+            (let ((dot (car shown))
+                  (nodes (cadr shown)))
+              (should (equal (mapcar #'car nodes) '("i < n" "total \"x\"" "exit")))
+              (should (cl-every #'cdr nodes))
+              ;; read back as the graph viewer does
+              (should (equal (codeql--dot-node-labels dot) '("i < n" "total \"x\"" "exit")))
+              (should (equal (codeql--dot-edges dot) '((0 1 "true") (0 2 "false") (1 2 nil))))
+              (should (codeql--graph-match-nodes dot nodes))))
+        (delete-directory dir t)))))
+
 (provide 'emacs-codeql-test)
 ;;; emacs-codeql-test.el ends here

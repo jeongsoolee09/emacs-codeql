@@ -4246,10 +4246,14 @@ unescaped [ can start a link."
 
 The path of `codeql--templated-query-formats' comes first, followed by
 the locations that library packs of other languages or versions use."
-  (delete-dups
-   (delq nil (list (codeql--templated-query-path language query-name)
-                   (format "%s.ql" query-name)
-                   (format "ide-contextual-queries/%s.ql" query-name)))))
+  (let ((capitalized (concat (upcase (substring query-name 0 1)) (substring query-name 1))))
+    (delete-dups
+     (delq nil (list (codeql--templated-query-path language query-name)
+                     (format "%s.ql" query-name)
+                     (format "ide-contextual-queries/%s.ql" query-name)
+                     ;; e.g. PrintCfg.ql of codeql/rust-all
+                     (format "ide-contextual-queries/%s.ql" capitalized)
+                     (format "%s.ql" capitalized))))))
 
 (defconst codeql--bundled-queries-directory
   (expand-file-name "queries" (file-name-directory (or load-file-name buffer-file-name)))
@@ -6341,8 +6345,9 @@ The innermost node of the graph there is selected when it is shown, see
   "Display the control flow graph of the function at point.
 
 This works in database source archive files, like `codeql-view-ast',
-for languages whose library packs come with a printCfg query, and for
-JavaScript, see `codeql--bundled-queries-directory'.  The graph is shown
+for languages whose library packs come with a printCfg query, like Rust,
+see `codeql--bqrs-edges-graph', and for JavaScript, see
+`codeql--bundled-queries-directory'.  The graph is shown
 as described for `codeql-graph-format'."
   (interactive)
   (if (buffer-live-p codeql--org-query-buffer)
@@ -6472,6 +6477,61 @@ must be called from the query buffer, see `codeql--location-link-path'."
                when (and (= (length tuple) 3) (equal (aref tuple 1) "semmle.label"))
                do (setcar node (aref tuple 2)))
       (nreverse nodes))))
+
+(defun codeql--dot-escape (string)
+  "Return STRING quoted for a dot attribute value."
+  (replace-regexp-in-string "[\"\\]" (lambda (c) (concat "\\" c)) string t t))
+
+(defun codeql--bqrs-edges-graph (bqrs-path id)
+  "Write the graph of the edges at BQRS-PATH of query ID to a dot file.
+
+For graph queries with an `edges' result set and no `nodes' one, like
+the printCfg queries built on the shared `ViewCfgQuery' module of
+codeql/controlflow, e.g. that of codeql/rust-all, which `codeql bqrs
+interpret' can't make a dot file of.  The nodes are the ends of the
+edges, and an edge is labelled with its `semmle.label' value.
+
+Return (DOT-PATH . NODES), NODES as for `codeql--bqrs-graph-nodes', or
+nil when the edges can't be decoded.  This must be called from the query
+buffer, see `codeql--location-link-path'."
+  (when-let* ((json (codeql--bqrs-to-json bqrs-path "id,url,string" "edges"))
+              (tuples (json-pointer-get
+                       (json-parse-string json :object-type 'alist) "/tuples")))
+    (let ((ids (make-hash-table :test #'equal))
+          (link-prefix (ignore-errors (codeql--source-link-prefix)))
+          (dot-path (expand-file-name (concat id ".dot") (concat bqrs-path ".dot.d")))
+          nodes edges)
+      (cl-flet ((node-id (entity)
+                  (let ((key (if (listp entity) (json-pointer-get entity "/id") entity)))
+                    (or (gethash key ids)
+                        (let ((url (and link-prefix (listp entity)
+                                        (codeql--location-url (json-pointer-get entity "/url")))))
+                          (push (cons (if (listp entity)
+                                          (json-pointer-get entity "/label")
+                                        (format "%s" entity))
+                                      (and url (codeql--location-link-path url)))
+                                nodes)
+                          (puthash key (hash-table-count ids) ids))))))
+        (cl-loop for tuple across tuples
+                 for from = (node-id (aref tuple 0))
+                 for to = (node-id (aref tuple 1))
+                 for label = (and (= (length tuple) 4)
+                                  (equal (aref tuple 2) "semmle.label")
+                                  (not (equal (aref tuple 3) ""))
+                                  (aref tuple 3))
+                 do (push (list from to label) edges)))
+      (setq nodes (nreverse nodes))
+      (make-directory (file-name-directory dot-path) t)
+      (with-temp-file dot-path
+        (insert "digraph {\n  compound=true;\n")
+        (cl-loop for (label) in nodes
+                 for n from 0
+                 do (insert (format "  %d[\"label\"=\"%s\"; ];\n" n (codeql--dot-escape (or label "")))))
+        (pcase-dolist (`(,from ,to ,label) (nreverse edges))
+          (insert (format "  %d -> %d[%s];\n" from to
+                          (if label (format "\"label\"=\"%s\"; " (codeql--dot-escape label)) ""))))
+        (insert "}\n"))
+      (cons dot-path nodes))))
 
 (defun codeql--dot-node-labels (dot-path)
   "Return the labels of the nodes of the dot file at DOT-PATH, by node id.
@@ -8105,15 +8165,23 @@ QUERY-PATH, and is shown in the Query Source section of the results."
        ((and (seq-contains-p compatible-query-kinds "Graph")
              (string= query-kind "graph")
              query-id)
-        (if-let ((dot-path (codeql--bqrs-to-dot bqrs-path query-id query-kind)))
-            (codeql--show-graph dot-path
-                                (when (buffer-live-p query-buffer)
-                                  (with-current-buffer query-buffer
-                                    (codeql--bqrs-graph-nodes bqrs-path)))
-                                query-buffer nil
-                                (prog1 codeql--cfg-position
-                                  (setq codeql--cfg-position nil)))
-          (message "Failed to interpret graph results in %s." bqrs-path)))
+        (let* ((names (mapcar (lambda (rs) (alist-get 'name rs))
+                              (alist-get 'result-sets bqrs-info)))
+               (graph (if (or (member "nodes" names) (not (member "edges" names)))
+                          (when-let ((dot-path (codeql--bqrs-to-dot bqrs-path query-id query-kind)))
+                            (cons dot-path
+                                  (when (buffer-live-p query-buffer)
+                                    (with-current-buffer query-buffer
+                                      (codeql--bqrs-graph-nodes bqrs-path)))))
+                        ;; edges only, see `codeql--bqrs-edges-graph'
+                        (with-current-buffer (if (buffer-live-p query-buffer) query-buffer
+                                               (current-buffer))
+                          (codeql--bqrs-edges-graph bqrs-path query-id)))))
+          (if graph
+              (codeql--show-graph (car graph) (cdr graph) query-buffer nil
+                                  (prog1 codeql--cfg-position
+                                    (setq codeql--cfg-position nil)))
+            (message "Failed to interpret graph results in %s." bqrs-path))))
        ;; fall through to raw results parsing
        (t
         ;; raw results are decoded one page of `codeql-max-raw-results' rows at a
