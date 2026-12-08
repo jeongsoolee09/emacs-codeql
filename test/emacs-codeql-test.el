@@ -4122,3 +4122,54 @@ As strings of their rows, texts and faces."
 
 (provide 'emacs-codeql-test)
 ;;; emacs-codeql-test.el ends here
+
+(ert-deftest codeql-test-run-error-shown-beside-the-query ()
+  "A failed run shows its error, what ran and what it likely means in a buffer."
+  (codeql-test--with-query-buffer
+    (let* ((calls nil)
+           (pack (make-temp-file "codeql-test-pack" t))
+           (qll (expand-file-name "Lib.qll" pack))
+           (bqrs (expand-file-name "a.bqrs" pack))
+           (error-name "* codeql-run-error:Lib.qll *")
+           (server-error nil))
+      (with-temp-file (expand-file-name "qlpack.yml" pack)
+        (insert "name: my/lib\nversion: 0.0.1\n"))
+      (with-temp-file qll (insert "predicate p() { any() }\n"))
+      (unwind-protect
+          (codeql-test--with-stubbed-server calls
+            (cl-letf (((symbol-function 'codeql--query-server2-handle-message)
+                       (lambda (&rest _) server-error)))
+              (setq server-error "The query depends on an extensional predicate my.lib.sinkModel which has not been defined.")
+              (codeql--query-server-request-run
+               (current-buffer) nil bqrs qll nil nil "/dbs/rust-db" t nil nil nil
+               '(:kind quick-eval :path "Lib.qll" :source "isSink(n)"))
+              (funcall (nth 1 (car calls)) '(:resultType 1))
+              (let ((buffer (get-buffer error-name)))
+                (should buffer)
+                (with-current-buffer buffer
+                  (let ((text (buffer-string)))
+                    (should (string-match-p "extensional predicate my.lib.sinkModel" text))
+                    (should (string-match-p "isSink(n)" text))
+                    (should (string-match-p "/dbs/rust-db" text))
+                    (should (string-match-p "my.lib.sinkModel is an extensible predicate" text))
+                    (should (string-match-p "the pack my/lib" text))
+                    (should (string-match-p "Quick evaluate it from a query in a pack" text)))))
+              ;; the next run completes: the failure is marked as history
+              (setq server-error nil)
+              (with-temp-file bqrs (insert "results"))
+              (codeql--query-server-request-run
+               (current-buffer) nil bqrs qll nil nil "/dbs/rust-db" t nil nil nil
+               '(:kind quick-eval :path "Lib.qll" :source "isSink(n)"))
+              (funcall (nth 1 (car calls)) '(:resultType 0))
+              (with-current-buffer error-name
+                (should (string-prefix-p "A later run" (buffer-string))))
+              ;; a canceled run opens no error buffer
+              (kill-buffer error-name)
+              (setq server-error "ERROR: the query was canceled")
+              (codeql--query-server-request-run
+               (current-buffer) nil bqrs qll nil nil "/dbs/rust-db" t nil nil nil
+               '(:kind quick-eval :path "Lib.qll" :source "isSink(n)"))
+              (funcall (nth 1 (car calls)) '(:resultType 4))
+              (should-not (get-buffer error-name))))
+        (when (get-buffer error-name) (kill-buffer error-name))
+        (delete-directory pack t)))))

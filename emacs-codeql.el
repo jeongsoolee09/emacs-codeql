@@ -9108,7 +9108,96 @@ a stale one."
                                                (plist-get outcome :provenance)
                                                (plist-get outcome :db-path))))
     ('error
-     (message "%s" (plist-get outcome :message)))))
+     (codeql--query-run-show-error outcome))))
+
+(defun codeql--run-error-buffer-name (query-path)
+  "Return the name of the buffer telling why a run of QUERY-PATH failed."
+  (format "* codeql-run-error:%s *"
+          (if query-path (file-name-nondirectory query-path) "query")))
+
+(defun codeql--pack-name (file)
+  "Return the name of the QL pack holding FILE, or nil."
+  (when-let* ((root (and file (codeql--find-project-root file)))
+              (spec (seq-find #'file-readable-p
+                              (list (expand-file-name "qlpack.yml" root)
+                                    (expand-file-name "codeql-pack.yml" root)))))
+    (with-temp-buffer
+      (insert-file-contents spec)
+      (when (re-search-forward "^name:[ \t]*\"?\\([^\"\n#]+?\\)\"?[ \t]*$" nil t)
+        (match-string 1)))))
+
+(defun codeql--run-error-hints (message query-path quick-eval)
+  "Return what the error MESSAGE of a run of QUERY-PATH likely means, as lines.
+QUICK-EVAL is non-nil for a quick evaluation."
+  (let ((hints nil))
+    (when (string-match "extensional predicate \\([^ \n]+\\) which has not been defined"
+                        message)
+      (let* ((predicate (match-string 1 message))
+             (pack (codeql--pack-name query-path)))
+        (push (format "%s is an extensible predicate, and no data extension (model pack) gives it rows in this run."
+                      predicate)
+              hints)
+        (push (format "The run compiles with the dependencies of %s, the pack of %s; a model pack only another pack depends on doesn't count."
+                      (if pack (format "the pack %s" pack) "the pack")
+                      (if query-path (file-name-nondirectory query-path) "the query"))
+              hints)
+        (push (if quick-eval
+                  "Quick evaluate it from a query in a pack that depends on the model pack, or add the model pack to this pack's dependencies."
+                "Add the model pack to this pack's dependencies.")
+              hints)))
+    (nreverse hints)))
+
+(defun codeql--query-run-show-error (outcome)
+  "Say that the run of OUTCOME failed, and show why beside its query.
+The first line goes to the echo area; the whole error, what ran and
+where, and what the error likely means go to a buffer of their own,
+which a canceled run doesn't open."
+  (let* ((text (string-trim (or (plist-get outcome :message) "The query run failed")))
+         (query-path (plist-get outcome :query-path))
+         (canceled (or (plist-get outcome :cancelled)
+                       (eql (plist-get outcome :result-type) 4))))
+    (if (or canceled (not query-path))
+        (message "%s" text)
+      (let ((buffer (get-buffer-create (codeql--run-error-buffer-name query-path)))
+            (db-path (plist-get outcome :db-path))
+            (hints (codeql--run-error-hints text query-path (plist-get outcome :quick-eval))))
+        (with-current-buffer buffer
+          (let ((inhibit-read-only t))
+            (erase-buffer)
+            (special-mode)
+            (insert (propertize "The query run failed" 'face 'error) "\n\n")
+            (insert (format "Ran:      %s\n"
+                            (codeql--query-run-history-name query-path (plist-get outcome :quick-eval)
+                                                            (plist-get outcome :provenance))))
+            (when-let ((source (and (eq (plist-get (plist-get outcome :provenance) :kind) 'quick-eval)
+                                    (plist-get (plist-get outcome :provenance) :source))))
+              (insert (format "Code:     %s\n"
+                              (truncate-string-to-width
+                               (replace-regexp-in-string "[ \t\n]+" " " (string-trim source))
+                               70 nil nil "..."))))
+            (insert (format "Query:    %s\n" (abbreviate-file-name query-path)))
+            (insert (format "Database: %s\n" (if db-path (abbreviate-file-name db-path) "?")))
+            (insert (format "At:       %s\n\n" (format-time-string "%F %T")))
+            (insert text "\n")
+            (when hints
+              (insert "\n" (propertize "What it likely means" 'face 'bold) "\n")
+              (dolist (hint hints) (insert "- " hint "\n")))
+            (goto-char (point-min))))
+        (display-buffer buffer '(nil (inhibit-same-window . t)))
+        (message "%s (the error is in %s)"
+                 (car (split-string text "\n")) (buffer-name buffer))))))
+
+(defun codeql--run-error-superseded (query-path)
+  "Note in the error buffer of QUERY-PATH, if any, that a later run completed."
+  (when-let ((buffer (and query-path (get-buffer (codeql--run-error-buffer-name query-path)))))
+    (with-current-buffer buffer
+      (let ((inhibit-read-only t))
+        (save-excursion
+          (goto-char (point-min))
+          (unless (looking-at "A later run")
+            (insert (propertize (format "A later run, at %s, completed: this failure is history.\n\n"
+                                        (format-time-string "%T"))
+                                'face 'success))))))))
 
 (defun codeql--query-run-report (handler outcome)
   "Hand the OUTCOME of a query run to HANDLER, or show it when that is nil."
@@ -9134,6 +9223,7 @@ The outcome is a plist, see `codeql--query-result-handler', with the
 OUTCOME is a `results' outcome, see `codeql--query-result-handler',
 which becomes an `empty' one when the run has no results."
   (message "Query run completed, checking results.")
+  (codeql--run-error-superseded (plist-get outcome :query-path))
   (run-hook-with-args 'codeql-query-run-functions outcome)
   (let* ((bqrs-path (plist-get outcome :bqrs-path))
          (buffer-context (plist-get outcome :buffer))
@@ -9220,7 +9310,8 @@ HANDLER receives the outcome, see `codeql--query-result-handler'."
                  (codeql--query-server-jsonrpc-unregister-request)))
              (codeql--query-run-failed
               handler buffer-context
-              (format "Error %s: %s\n%s\n" code message data)))))
+              (format "Error %s: %s\n%s\n" code message data)
+              :query-path query-path :db-path db-path :quick-eval quick-eval :provenance provenance))))
       (cond
        ;; legacy query-server
        ((string= codeql-query-server "query-server")
@@ -9299,7 +9390,8 @@ HANDLER receives the outcome, see `codeql--query-result-handler'."
                    (if errors
                        (codeql--query-run-failed
                         handler buffer-context errors
-                        :result-type (plist-get params :resultType))
+                        :result-type (plist-get params :resultType)
+                        :query-path query-path :db-path db-path :quick-eval quick-eval :provenance provenance)
                      (codeql--query-run-completed
                       handler (append outcome (list :log-path log-path))))))
                :error-fn error-fn
@@ -9381,7 +9473,8 @@ HANDLER receives the outcome, see `codeql--query-result-handler'."
                   messages)
                  (if errors
                      (codeql--query-run-failed
-                      handler buffer-context (string-join (nreverse errors) "\n"))
+                      handler buffer-context (string-join (nreverse errors) "\n")
+                      :query-path query-path :db-path db-path :quick-eval quick-eval :provenance provenance)
                    ;; note: this is a nested jsonrpc request, maintain buffer-local context
                    (codeql--query-server-request-run
                     buffer-context qlo-path
@@ -9403,7 +9496,8 @@ HANDLER receives the outcome, see `codeql--query-result-handler'."
                    (codeql--query-server-jsonrpc-unregister-request)))
                (codeql--query-run-failed
                 handler buffer-context
-                (format "Error %s: %s\n%s\n" code message data)))
+                (format "Error %s: %s\n%s\n" code message data)
+                :query-path query-path :db-path db-path :quick-eval quick-eval :provenance provenance))
              :deferred :compilation/compileQuery)
           ;; register this request so we can cancel it if need be
           (codeql--query-server-jsonrpc-register-request
