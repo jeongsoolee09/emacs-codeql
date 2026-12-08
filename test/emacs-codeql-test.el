@@ -3789,7 +3789,7 @@ As strings of their rows, texts and faces."
       (should (equal (codeql--query-server2-handle-message
                       '(:resultType 2 :message "regexpMatch(\".*%s\") is not a valid regexp"))
                      "regexpMatch(\".*%s\") is not a valid regexp"))
-      (should (string-match-p "codeql-query-server-default-args"
+      (should (string-match-p "codeql-query-server-ram"
                               (codeql--query-server2-handle-message '(:resultType 3))))
       (should (string-match-p "upgrade the database"
                               (codeql--query-server2-handle-message '(:resultType 5))))
@@ -4122,3 +4122,120 @@ As strings of their rows, texts and faces."
 
 (provide 'emacs-codeql-test)
 ;;; emacs-codeql-test.el ends here
+
+;;; Memory and stalls of query servers
+
+(defmacro codeql-test--with-started-server (shown &rest body)
+  "Start a stand-in query server, run BODY, and stop it.
+Messages are pushed onto SHOWN; the RAM options are those of
+`codeql-test--ram-options'."
+  (declare (indent 1) (debug t))
+  `(codeql-test--with-query-buffer
+     (setq buffer-file-name "/w/pack/Q.ql"
+           codeql--cli-buffer-local '("codeql"))
+     (let ((codeql-query-server "query-server2")
+           (codeql-evaluator-log nil)
+           (codeql-register-last-database nil))
+       (cl-letf (((symbol-function 'message)
+                  (lambda (fmt &rest args) (when fmt (push (apply #'format fmt args) ,shown))))
+                 ((symbol-function 'codeql--query-server-resolve-ram)
+                  (lambda (&optional max-ram)
+                    (setq codeql-test--ram-asked max-ram)
+                    codeql-test--ram-options))
+                 ((symbol-function 'codeql--make-server-process)
+                  (lambda (&rest args)
+                    (make-process :name "codeql-test-start" :command '("cat")
+                                  :stderr (plist-get args :stderr)
+                                  :connection-type 'pipe :noquery t))))
+         (unwind-protect
+             (progn
+               (ignore-errors (codeql--query-server-start nil))
+               ,@body)
+           (when (and codeql--query-server (jsonrpc-running-p codeql--query-server))
+             (codeql--query-server-stop codeql--query-server))
+           (setq buffer-file-name nil))))))
+
+(defvar codeql-test--ram-options '("-J-Xmx4994M" "--off-heap-ram=580"))
+(defvar codeql-test--ram-asked nil)
+
+(defun codeql-test--server-stderr ()
+  "Return the stderr buffer the current query server was started with."
+  (or (plist-get (gethash codeql--query-server codeql--query-servers) :stderr)
+      (let ((name (jsonrpc-name codeql--query-server)))
+        (or (get-buffer (format "*%s stderr*" name))
+            (get-buffer (format " *%s stderr*" name))))))
+
+(ert-deftest codeql-test-query-server-start-says-its-memory ()
+  "A new query server says how much memory it got, and from where."
+  (let ((shown nil)
+        (codeql-query-server-ram nil))
+    (codeql-test--with-started-server shown
+      (should-not codeql-test--ram-asked)
+      (should (member "Started query server, with 5574 MB of memory (4994 MB heap, 580 MB off-heap), the CLI's choice: see `codeql-query-server-ram'."
+                      shown))))
+  (let ((shown nil)
+        (codeql-query-server-ram 16384))
+    (codeql-test--with-started-server shown
+      (should (equal codeql-test--ram-asked 16384))
+      (should (member "Started query server, with 5574 MB of memory (4994 MB heap, 580 MB off-heap)."
+                      shown)))))
+
+(ert-deftest codeql-test-query-server-stall-says-why ()
+  "A step that doesn't move says for how long, and whether memory is short."
+  (let ((shown nil)
+        (codeql-query-server-stall-seconds 30)
+        (now (float-time)))
+    (codeql-test--with-started-server shown
+      (let* ((server codeql--query-server)
+             (progress (lambda (step message)
+                         (codeql--query-server-handle-notification
+                          server 'ql/progressUpdated
+                          (list :step step :maxStep 1000 :message message))))
+             (watchdog (lambda ()
+                         (seq-find (lambda (timer)
+                                     (and (eq (timer--function timer)
+                                              'codeql--query-server-watchdog)
+                                          (memq server (timer--args timer))))
+                                   timer-list))))
+        (funcall progress 611 "Evaluating Flow::edges#ff")
+        (should (funcall watchdog))
+        ;; the same step later, without a message
+        (funcall progress 611 "")
+        (setq shown nil)
+        (cl-letf (((symbol-function 'float-time) (lambda (&rest _) (+ now 200))))
+          (apply (timer--function (funcall watchdog)) (timer--args (funcall watchdog))))
+        (should (string-match-p "\\`Still evaluating step 611/1000 (Evaluating Flow::edges#ff), for 3m 2[01]s"
+                                (car shown)))
+        (should (string-match-p "nothing in its stderr says it is short of memory" (car shown)))
+        ;; the evaluator thrashes
+        (with-current-buffer (codeql-test--server-stderr)
+          (goto-char (point-max))
+          ;; as the process does, whatever jsonrpc made of the buffer
+          (cl-letf* ((inhibit-read-only t)
+                     ((symbol-function 'float-time) (lambda (&rest _) (+ now 220))))
+            (insert "[2026-12-05 10:00:01] Pausing evaluation to evict 176.45MiB ARRAYS\n"
+                  "[2026-12-05 10:00:01] Unpausing evaluation: 88MiB in memory written to disk\n"
+                    "[2026-12-05 10:00:02] Pausing evaluation to evict 176.45MiB ARRAYS\n")))
+        (setq shown nil)
+        (cl-letf (((symbol-function 'float-time) (lambda (&rest _) (+ now 230))))
+          (apply (timer--function (funcall watchdog)) (timer--args (funcall watchdog))))
+        (should (string-match-p "evicted to disk 2 times in the last minute, short of memory (it has 5574 MB of memory (4994 MB heap, 580 MB off-heap)): set .codeql-query-server-ram. higher"
+                                (car shown)))
+        ;; the run ends: no more watching
+        (setq codeql--query-server-jsonrpc-current-connection server)
+        (codeql--query-server-jsonrpc-unregister-request)
+        (should-not (funcall watchdog))))))
+
+(ert-deftest codeql-test-query-server-stderr-is-bounded ()
+  "The stderr buffer of a query server keeps its newest lines only."
+  (let ((shown nil)
+        (codeql-query-server-stderr-max-size 1000))
+    (codeql-test--with-started-server shown
+      (with-current-buffer (codeql-test--server-stderr)
+        (let ((inhibit-read-only t))
+          (dotimes (i 200)
+            (goto-char (point-max))
+            (insert (format "line %03d of the log\n" i))))
+        (should (<= (buffer-size) 1000))
+        (should (string-suffix-p "line 199 of the log\n" (buffer-string)))
+        (should (string-prefix-p "line " (buffer-string)))))))

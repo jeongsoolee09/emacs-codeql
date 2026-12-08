@@ -250,7 +250,15 @@ Select `i` (inherit) on the control panel of a buffer without a query server to 
 
 Restarting a server starts a new one with the same options, used by the same buffers, which keep their query history, and registers their database again.
 
-When a server you didn't stop goes away, e.g. the JVM runs out of memory or the process is killed, the echo area says so: how it ended (exit status or signal), the last line of its stderr and the buffer that holds the rest, and that `codeql-query-server-start` starts a new one. When a query fails, the server's own message is shown as is; without one, the message names the next step, e.g. more memory through `--ram` in `codeql-query-server-default-args` when the evaluator ran out of it, or upgrading the database when its dbscheme doesn't match the query's.
+#### Memory and stalls
+
+When a query server starts, the echo area says how much memory it has, e.g. `Started query server, with 5574 MB of memory (4994 MB heap, 580 MB off-heap), the CLI's choice`. By default the CLI picks the amount from the machine's memory; set `codeql-query-server-ram` to a number of megabytes to choose it, and restart the server for it to take effect.
+
+A run that stays on the same evaluation step for `codeql-query-server-stall-seconds` (30 by default, nil turns this off) is reported in the echo area, and again every as many seconds: which step it is on, what the evaluator is doing and for how long. When the evaluator's stderr says it paused evaluation to evict data to disk in the last minute, the message says it is short of memory, how much it has, and to set `codeql-query-server-ram` higher or narrow the query; otherwise it says nothing points to memory and that `M-x codeql-query-server-cancel-query` cancels the run.
+
+The stderr buffer of a server (`l` in the server list) keeps its newest output: when it grows past `codeql-query-server-stderr-max-size` characters (1000000 by default), its older half is dropped.
+
+When a server you didn't stop goes away, e.g. the JVM runs out of memory or the process is killed, the echo area says so: how it ended (exit status or signal), the last line of its stderr and the buffer that holds the rest, and that `codeql-query-server-start` starts a new one. When a query fails, the server's own message is shown as is; without one, the message names the next step, e.g. more memory through `codeql-query-server-ram` when the evaluator ran out of it, or upgrading the database when its dbscheme doesn't match the query's.
 
 When [consult](https://github.com/minad/consult) is installed the picker uses it, and you can narrow to the current project with `p` or to other projects with `o`. With [embark](https://github.com/oantolin/embark), the candidates offer the actions in `codeql-query-server-map`, with the same keys.
 

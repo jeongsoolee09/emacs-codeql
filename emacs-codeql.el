@@ -368,6 +368,37 @@ uses it."
   :type '(repeat string)
   :group 'emacs-codeql)
 
+(define-obsolete-variable-alias 'codeql--query-server-max-ram 'codeql-query-server-ram "0.3")
+
+(defcustom codeql-query-server-ram nil
+  "The memory, in MB, that the evaluator of a query server keeps below.
+
+When nil, the CLI picks it with `codeql resolve ram', which can be far
+less than the machine has.  The echo area says how much a server got when
+it starts.  An evaluator short of memory for its database evicts to disk
+over and over, which looks like a hang; a run stalled like that says so,
+see `codeql-query-server-stall-seconds'.  A new value applies to the
+query servers started afterwards."
+  :type '(choice (const :tag "The CLI's choice" nil) (integer :tag "MB"))
+  :group 'emacs-codeql)
+
+(defcustom codeql-query-server-stall-seconds 30
+  "Seconds without progress after which a running query says what it waits on.
+
+The echo area then says, every so many seconds, which step the
+evaluation is at and for how long, and whether the evaluator keeps
+evicting to disk for lack of memory.  When nil, it says nothing."
+  :type '(choice (const :tag "Never" nil) number)
+  :group 'emacs-codeql)
+
+(defcustom codeql-query-server-stderr-max-size 1000000
+  "The most characters the stderr buffer of a query server keeps.
+
+The oldest lines go first.  A server short of memory can log several
+lines a second for hours.  When nil, the buffer keeps everything."
+  :type '(choice (const :tag "Everything" nil) integer)
+  :group 'emacs-codeql)
+
 (defcustom codeql-remote-server-ready-timeout 60
   "Seconds to wait for a remote query or CLI server process to start."
   :type 'number
@@ -570,11 +601,6 @@ runs the saved query.")
 
 (defvar codeql--run-query-save-asked nil
   "Non-nil when the user was already asked to save the query for this run.")
-
-(defvar codeql--query-server-max-ram nil
-  "The max amount of RAM to use for query server evaluations.
-
-Leave nil for default.")
 
 ;; we use buffer-local copies of these so we can play context dependent tricks
 (defvar-local codeql--cli-buffer-local nil)
@@ -1120,10 +1146,11 @@ If optional MARKER, return a marker instead"
   (message "handle notification"))
 
 (cl-defmethod codeql--query-server-handle-notification
-  (_server (method (eql ql/progressUpdated)) &rest params)
+  (server (method (eql ql/progressUpdated)) &rest params)
   "Handle SERVER's ql/progressUpdated notification with PARAMS."
   ;;(message "%s %s" method params)
   (cl-destructuring-bind ((&key step maxStep message &allow-other-keys)) params
+    (codeql--query-server-note-progress server step maxStep message)
     (unless (string= message "")
       (message "[%s] step %s/%s -> %s" method step maxStep message))))
 
@@ -1171,7 +1198,7 @@ the kind of error and what to do about it."
                    (pcase resultType
                      (1 "ERROR: the query server failed without saying why; its stderr may tell, see M-x codeql-query-servers")
                      (2 "ERROR: the query didn't compile")
-                     (3 "ERROR: the evaluator ran out of memory; add e.g. --ram=8192 to `codeql-query-server-default-args' and restart the query server, or narrow the query")
+                     (3 "ERROR: the evaluator ran out of memory; set `codeql-query-server-ram' higher, e.g. 8192, and restart the query server, or narrow the query")
                      (4 "ERROR: the query was canceled")
                      (5 "ERROR: the database's dbscheme doesn't match the QL libraries; upgrade the database or use matching library packs")
                      (6 "ERROR: no upgrade of the database's dbscheme to the QL libraries' was found; use library packs that match the database")
@@ -1313,7 +1340,137 @@ This depends on `codeql-share-query-server'."
 (defvar codeql--query-servers (make-hash-table :test #'eq)
   "The running query server connections, and what they were started with.
 
-The values are plists with :project, :remote, :args and :started.")
+The values are plists with :project, :remote, :args, :ram, :stderr (the
+buffer the server writes its stderr to) and :started,
+and the :progress, :progress-at and :evictions of the running evaluation,
+see `codeql--query-server-note-progress'.")
+
+;;; Memory and stalls of query servers
+
+(defun codeql--query-server-ram-description (options)
+  "Return how much memory the RAM OPTIONS of `codeql resolve ram' give, or nil."
+  (let ((number (lambda (regexp)
+                  (seq-some (lambda (option)
+                              (and (string-match regexp option)
+                                   (string-to-number (match-string 1 option))))
+                            options))))
+    (when-let ((heap (funcall number "\\`-J-Xmx\\([0-9]+\\)[Mm]\\'")))
+      (let ((off-heap (or (funcall number "\\`--off-heap-ram=\\([0-9]+\\)\\'") 0)))
+        (format "%d MB of memory (%d MB heap, %d MB off-heap)"
+                (+ heap off-heap) heap off-heap)))))
+
+(defun codeql--duration (seconds)
+  "Return SECONDS as a short duration, like 45s or 3m 05s or 1h 02m."
+  (let ((seconds (round seconds)))
+    (cond ((< seconds 60) (format "%ds" seconds))
+          ((< seconds 3600) (format "%dm %02ds" (/ seconds 60) (% seconds 60)))
+          (t (format "%dh %02dm" (/ seconds 3600) (% (/ seconds 60) 60))))))
+
+(defvar codeql--query-server-watchdogs (make-hash-table :test #'eq)
+  "The timers watching the progress of query servers that are evaluating.")
+
+(defun codeql--query-server-info-put (server key value)
+  "Set KEY of the info of query SERVER, see `codeql--query-servers', to VALUE."
+  (when-let ((info (gethash server codeql--query-servers)))
+    (puthash server (plist-put info key value) codeql--query-servers)))
+
+(defun codeql--query-server-note-progress (server step max-step what)
+  "Note that query SERVER is at STEP of MAX-STEP, doing WHAT.
+A step that doesn't move for `codeql-query-server-stall-seconds' is
+then reported by `codeql--query-server-watchdog'."
+  (when-let ((info (gethash server codeql--query-servers)))
+    (unless (equal step (car (plist-get info :progress)))
+      (codeql--query-server-info-put server :progress-at (float-time)))
+    (codeql--query-server-info-put
+     server :progress (list step max-step
+                            (if (and (stringp what) (not (string-empty-p what)))
+                                what
+                              (nth 2 (plist-get info :progress)))))
+    (when (and codeql-query-server-stall-seconds
+               (not (gethash server codeql--query-server-watchdogs)))
+      (puthash server
+               (run-at-time codeql-query-server-stall-seconds codeql-query-server-stall-seconds
+                            #'codeql--query-server-watchdog server)
+               codeql--query-server-watchdogs))))
+
+(defun codeql--query-server-progress-done (server)
+  "Forget the progress of query SERVER, whose evaluation ended."
+  (when-let ((timer (gethash server codeql--query-server-watchdogs)))
+    (cancel-timer timer)
+    (remhash server codeql--query-server-watchdogs))
+  (codeql--query-server-info-put server :progress nil))
+
+(defun codeql--query-server-recent-evictions (info &optional now)
+  "Return how often the server of INFO evicted to disk in the minute before NOW."
+  (let ((since (- (or now (float-time)) 60)))
+    (seq-count (lambda (time) (> time since)) (plist-get info :evictions))))
+
+(defun codeql--query-server-stall-message (info &optional now)
+  "Return what the server of INFO is stuck on at NOW, or nil if it isn't."
+  (let* ((now (or now (float-time)))
+         (progress (plist-get info :progress))
+         (since (and progress (plist-get info :progress-at)
+                     (- now (plist-get info :progress-at)))))
+    (when (and since codeql-query-server-stall-seconds
+               (>= since codeql-query-server-stall-seconds))
+      (pcase-let ((`(,step ,max-step ,what) progress)
+                  (evictions (codeql--query-server-recent-evictions info now)))
+        (concat
+         (format "Still evaluating step %s/%s%s, for %s" step max-step
+                 (if what (format " (%s)" what) "")
+                 (codeql--duration since))
+         (if (> evictions 0)
+             (format "; the evaluator evicted to disk %d time%s in the last minute, short of memory%s: set `codeql-query-server-ram' higher and restart the server, or narrow the query"
+                     evictions (if (= evictions 1) "" "s")
+                     (if-let ((ram (plist-get info :ram)))
+                         (format " (it has %s)" ram)
+                       ""))
+           (substitute-command-keys
+            "; nothing in its stderr says it is short of memory, \\[codeql-query-server-cancel-query] cancels")))))))
+
+(defun codeql--query-server-watchdog (server)
+  "Say what query SERVER is stuck on, or stop watching it once it's done."
+  (let ((info (gethash server codeql--query-servers)))
+    (if (not (and info (plist-get info :progress)))
+        (codeql--query-server-progress-done server)
+      (when-let ((stall (codeql--query-server-stall-message info)))
+        (message "%s" stall)))))
+
+(defun codeql--query-server-stderr-changed (server beg end)
+  "Note the evictions to disk that query SERVER logged between BEG and END.
+Then trim the stderr buffer to `codeql-query-server-stderr-max-size'."
+  (when-let ((info (gethash server codeql--query-servers)))
+    (save-excursion
+      (goto-char beg)
+      (forward-line 0)
+      (let ((evictions nil)
+            (since (- (float-time) 60)))
+        (while (re-search-forward "Pausing evaluation to evict" end t)
+          (push (float-time) evictions))
+        (when evictions
+          (codeql--query-server-info-put
+           server :evictions
+           (append evictions
+                   (seq-filter (lambda (time) (> time since)) (plist-get info :evictions))))))))
+  (when (and codeql-query-server-stderr-max-size
+             (> (buffer-size) codeql-query-server-stderr-max-size))
+    (let ((inhibit-read-only t)
+          (inhibit-modification-hooks t))
+      (save-excursion
+        ;; keep the newest half, so that not every line trims again
+        (goto-char (- (point-max) (/ codeql-query-server-stderr-max-size 2)))
+        (forward-line 1)
+        (delete-region (point-min) (point))))))
+
+(defun codeql--query-server-watch-stderr (server buffer)
+  "Watch the stderr BUFFER of query SERVER.
+See `codeql--query-server-stderr-changed'."
+  (with-current-buffer buffer
+    (add-hook 'after-change-functions
+              (lambda (beg end _length)
+                (codeql--query-server-stderr-changed server beg end))
+              nil t)))
+
 
 (defun codeql--query-server-copy-state (source)
   "Copy the shared query server state of buffer SOURCE to the current buffer."
@@ -1418,6 +1575,7 @@ and how to go on."
 
 (defun codeql--query-server-on-shutdown (obj buffer-context)
   "Clear the server and database state of the buffers that used server OBJ."
+  (codeql--query-server-progress-done obj)
   (remhash obj codeql--query-servers)
   (let ((buffers (codeql--query-server-buffers obj)))
     (when (and (buffer-live-p buffer-context) (not (memq buffer-context buffers)))
@@ -8877,6 +9035,8 @@ was analyzed.  Raw BQRS results are shown decoded."
 (defun codeql--query-server-jsonrpc-unregister-request ()
   (when codeql-verbose-commands
     (message "Unregistering jsonrpc request: %s" codeql--query-server-jsonrpc-current-id))
+  (when codeql--query-server-jsonrpc-current-connection
+    (codeql--query-server-progress-done codeql--query-server-jsonrpc-current-connection))
   (setq codeql--query-server-jsonrpc-current-id nil)
   (setq codeql--query-server-jsonrpc-current-connection nil)
   (setq codeql--query-server-jsonrpc-current-deferred nil))
@@ -11447,7 +11607,10 @@ and get their active database registered again."
   "Display the standard error buffer of query SERVER."
   (interactive (list (codeql--read-query-server "Stderr of query server: ")))
   (display-buffer
-   (or (and (fboundp 'jsonrpc-stderr-buffer)
+   (or (let ((stderr (plist-get (gethash server codeql--query-servers) :stderr)))
+         ;; the server writes to the buffer it was started with
+         (and (buffer-live-p stderr) stderr))
+       (and (fboundp 'jsonrpc-stderr-buffer)
             (buffer-live-p (jsonrpc-stderr-buffer server))
             (jsonrpc-stderr-buffer server))
        ;; jsonrpc hides the stderr buffer that the server was started with
@@ -11636,7 +11799,7 @@ says should share it."
   ;; prefer query-server2 when available, known before its options are
   (unless codeql-query-server
     (setq codeql-query-server (codeql--resolve-query-server)))
-  (let* ((ram-options (codeql--query-server-resolve-ram codeql--query-server-max-ram))
+  (let* ((ram-options (codeql--query-server-resolve-ram codeql-query-server-ram))
          (server-args (append
                        args
                        ram-options
@@ -11674,6 +11837,7 @@ says should share it."
                                    (file-name-base (directory-file-name default-directory))
                                    (or (file-name-nondirectory (buffer-file-name))
                                        "(no file name)")))))
+           (stderr (get-buffer-create (format "*%s stderr*" name)))
            (cmd (append
                  codeql--cli-buffer-local
                  (list "execute"
@@ -11698,7 +11862,7 @@ says should share it."
                 :command cmd
                 :connection-type 'pipe
                 :noquery t
-                :stderr (get-buffer-create (format "*%s stderr*" name))))
+                :stderr stderr))
              :name name
              :notification-dispatcher #'codeql--query-server-handle-notification
              :request-dispatcher #'codeql--query-server-handle-request
@@ -11711,13 +11875,21 @@ says should share it."
                (list :project project
                      :remote (file-remote-p default-directory)
                      :args args
+                     :ram (codeql--query-server-ram-description ram-options)
+                     :stderr stderr
                      :started (float-time))
                codeql--query-servers)
+      (codeql--query-server-watch-stderr codeql--query-server stderr)
       ;; created up front so that buffers sharing this server share it too
       (unless codeql--completed-query-history
         (setq codeql--completed-query-history (make-hash-table :test #'equal)))
       (codeql--query-server-share)
-      (message "Started query server.")
+      (let ((ram (codeql--query-server-ram-description ram-options)))
+        (message "Started query server%s."
+                 (cond ((not ram) "")
+                       (codeql-query-server-ram (format ", with %s" ram))
+                       (t (format ", with %s, the CLI's choice: see `codeql-query-server-ram'"
+                                  ram)))))
       (when codeql-register-last-database
         (codeql--register-last-database)))))
 
