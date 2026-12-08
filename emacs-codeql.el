@@ -8993,6 +8993,17 @@ QUICK-EVAL is `count', only the number of results is computed.  See
     ;; any non-null value will trigger a full query run
     `(:query (:xx ""))))
 
+(defun codeql--file-sha1 (path)
+  "Return the SHA-1 of the contents of the file PATH, or nil when it can't be read."
+  (when (and path (file-readable-p path))
+    (with-temp-buffer
+      (insert-file-contents path)
+      (secure-hash 'sha1 (current-buffer)))))
+
+(defun codeql--run-sha1 (entry)
+  "Return the SHA-1 of the query file the run ENTRY ran, or nil if unknown."
+  (plist-get (plist-get entry :provenance) :sha1))
+
 (defun codeql--query-provenance (query-path quick-eval)
   "Return the provenance of running QUERY-PATH with QUICK-EVAL.
 
@@ -9014,9 +9025,10 @@ Other code that runs queries, e.g. to evaluate a snippet that has no
 file of its own, can pass a `quick-eval' provenance whose :path is nil.
 
 Either has :cold non-nil when the run follows clearing the evaluation
-cache, see `codeql-query-server-run-query-cold'."
+cache, see `codeql-query-server-run-query-cold'.  A `file' run has the
+:sha1 of the file it ran, see `codeql--file-sha1'."
   (if (not quick-eval)
-      (list :kind 'file :path query-path)
+      (list :kind 'file :path query-path :sha1 (codeql--file-sha1 query-path))
     (let* ((pred-pos (codeql--quick-eval-predicate-position quick-eval))
            (bounds (codeql--quick-eval-bounds quick-eval))
            (beg (car bounds))
@@ -12197,10 +12209,14 @@ counts, the most tuples first."
 COSTS are those of the last run of the query, see `codeql-xray--costs',
 BEFORE those of the run before it.  REGIONED are the definitions with
 regions in the views.  SAVED is the `float-time' the query was last saved
-at since the x-ray opened, so costs of runs requested before are stale."
+at since the x-ray opened, so costs of runs requested before are stale.
+FILE-SHA1 is the SHA-1 of the file the last compilation compiled, and
+FILE-RESULT its result; SHOWN-SHA1 is the SHA-1 of the code the views
+show, the file's or that of an earlier run, see
+`codeql-xray-choose-run'."
   src path module views defs users coded mapped blocks result error unused
   index peeks active compiling elapsed proc map-cache timer last gone costs before
-  regioned saved)
+  regioned saved file-sha1 file-result shown-sha1)
 
 (defvar-local codeql-xray--state nil
   "The x-ray of the query of this buffer, or of the one it is a view of.")
@@ -13478,6 +13494,131 @@ where it isn't the dumped one."
                    (overlay-put ov 'after-string (overlay-get ov 'codeql-xray-after))))))
            rows))))))
 
+(defcustom codeql-xray-kept-compilations 10
+  "How many compilations of queries the x-ray keeps, for the runs of their code.
+
+The x-ray shows the DIL and RA of the code an earlier run ran, when it
+compiled that code, see `codeql-xray-choose-run'."
+  :type 'integer
+  :group 'emacs-codeql)
+
+(defvar codeql-xray--kept nil
+  "The kept compilations, as ((PATH . SHA1) . RESULT), the latest first.
+See `codeql-xray-kept-compilations'.")
+
+(defun codeql-xray--keep (path sha1 result)
+  "Keep the compilation RESULT of the code of PATH whose SHA-1 is SHA1."
+  (let ((key (cons (expand-file-name path) sha1)))
+    (setq codeql-xray--kept
+          (cons (cons key result)
+                (seq-remove (lambda (kept) (equal (car kept) key)) codeql-xray--kept)))
+    (when (> (length codeql-xray--kept) (max 1 codeql-xray-kept-compilations))
+      (setcdr (nthcdr (1- (max 1 codeql-xray-kept-compilations)) codeql-xray--kept) nil))))
+
+(defun codeql-xray--kept-result (path sha1)
+  "Return the kept compilation of the code of PATH whose SHA-1 is SHA1, or nil."
+  (and path sha1 (cdr (assoc (cons (expand-file-name path) sha1) codeql-xray--kept))))
+
+(defun codeql-xray--compiled (state result sha1)
+  "Show RESULT, compiling the file of STATE whose SHA-1 was SHA1.
+Successful compilations are kept for the runs of their code."
+  (setf (codeql-xray-file-sha1 state) sha1
+        (codeql-xray-file-result state) result
+        (codeql-xray-shown-sha1 state) sha1)
+  (when (and sha1 result (plist-get result :success))
+    (codeql-xray--keep (codeql-xray-path state) sha1 result))
+  (codeql-xray-show state result))
+
+(defun codeql-xray--run-code (state entry)
+  "Say whether the x-ray STATE has the compiled code of the run ENTRY.
+That is `file' when the run ran the code the file had at its last
+compilation, `kept' when that code's compilation is kept, `lost' when
+it isn't, and nil when the code of the run is unknown."
+  (let ((sha1 (codeql--run-sha1 entry)))
+    (cond ((null sha1) nil)
+          ((equal sha1 (codeql-xray-file-sha1 state)) 'file)
+          ((codeql-xray--kept-result (codeql-xray-path state) sha1) 'kept)
+          (t 'lost))))
+
+(defun codeql-xray--show-run-code (state entry)
+  "Show the DIL and RA of the code the run ENTRY ran in the x-ray STATE.
+Keep showing those of the file when that code wasn't kept."
+  (let ((sha1 (codeql--run-sha1 entry)))
+    (unless (or (null sha1) (equal sha1 (codeql-xray-shown-sha1 state)))
+      (pcase (codeql-xray--run-code state entry)
+        ('file
+         (setf (codeql-xray-shown-sha1 state) sha1)
+         (codeql-xray-show state (codeql-xray-file-result state)))
+        ('kept
+         (setf (codeql-xray-shown-sha1 state) sha1)
+         (codeql-xray-show state (codeql-xray--kept-result (codeql-xray-path state) sha1)))))))
+
+(defun codeql-xray--costs-cached-p (costs)
+  "Return non-nil when no relation of COSTS was computed, all came from the cache."
+  (let ((by (codeql-xray--costs-by costs)))
+    (and (> (hash-table-count by) 0)
+         (cl-loop for cost being the hash-values of by
+                  never (codeql-xray--cost-computed cost)))))
+
+(defun codeql-xray--run-label (state entry)
+  "Describe the run ENTRY of the query of the x-ray STATE, for choosing it."
+  (let ((costs (codeql-xray-costs state)))
+    (string-join
+     (delq nil
+           (list (codeql--hotspots-clock entry)
+                 (and (codeql--same-run-p entry (car (codeql--query-runs (codeql-xray-src state))))
+                      "latest")
+                 (and (codeql--performance-baseline-p entry) "baseline")
+                 (and costs (codeql--same-run-p entry (codeql-xray--costs-entry costs))
+                      "shown")
+                 (pcase (codeql-xray--run-code state entry)
+                   ('file "the code of the file")
+                   ('kept "earlier code, compiled")
+                   ('lost "earlier code, not compiled"))))
+     ", ")))
+
+(defun codeql-xray--read-run (state prompt)
+  "Read a run of the query of the x-ray STATE with PROMPT."
+  (let* ((src (codeql-xray-src state))
+         (runs (and (buffer-live-p src) (codeql--query-runs src)))
+         (candidates (cl-loop for run in runs
+                              for i from 1
+                              collect (cons (format "%d  %s" i (codeql-xray--run-label state run))
+                                            run))))
+    (unless candidates
+      (user-error "No run of the query with an evaluator log yet: %s runs it"
+                  (codeql-xray--command-key #'codeql-xray-run-query)))
+    (cdr (assoc (completing-read prompt
+                                 (lambda (string pred action)
+                                   (if (eq action 'metadata)
+                                       '(metadata (display-sort-function . identity))
+                                     (complete-with-action action candidates string pred)))
+                                 nil t)
+                candidates))))
+
+(defun codeql-xray-choose-run (&optional run)
+  "Show the costs of RUN of the query in the x-ray, and the code it ran.
+
+Interactively, choose among the runs of the query in its history, the
+latest first.  The x-ray shows the costs of the latest run otherwise,
+which may have read everything from the cache.  The DIL and RA are those
+of the code the run ran when the x-ray compiled that code, see
+`codeql-xray-kept-compilations'; else they are the file's and the header
+line says the costs come from other code.  A later run shows its own
+costs again."
+  (interactive)
+  (let ((state (car (codeql-xray--current))))
+    (setq run (or run (codeql-xray--read-run state "Show the costs of the run: ")))
+    (unless (and (plist-get run :log-path) (file-exists-p (plist-get run :log-path)))
+      (user-error "The evaluator log of that run is gone"))
+    (codeql-xray--load-costs state run)
+    (message "Showing the costs of the run at %s%s"
+             (codeql--hotspots-clock run)
+             (pcase (codeql-xray--run-code state run)
+               ('kept ", with the DIL and RA of the code it ran")
+               ('lost ", which ran earlier code the x-ray didn't compile")
+               (_ "")))))
+
 (defun codeql-xray--load-costs (state entry)
   "Show where the time of a run of the query of STATE went.
 
@@ -13492,6 +13633,7 @@ of the run, or its entry in the query history, see
                (equal (expand-file-name query-path)
                       (expand-file-name (codeql-xray-path state)))
                (file-exists-p log-path))
+      (codeql-xray--show-run-code state entry)
       (cl-flet* ((live-p ()
                    (and (buffer-live-p src)
                         (eq (buffer-local-value 'codeql-xray--state src) state)))
@@ -13921,6 +14063,7 @@ Or a failed one with the message ERRORS when OUTPUT isn't JSON."
       (user-error "The CodeQL CLI of this buffer isn't known yet"))
     (codeql--await-search-paths)
     (let* ((paths (codeql--search-path))
+           (sha1 (codeql--file-sha1 (codeql-xray-path state)))
            (command (append codeql--cli-buffer-local
                             (list "query" "compile" "--dump-dil" "--dump-ra"
                                   "--format=json" "--threads=0")
@@ -13959,15 +14102,20 @@ Or a failed one with the message ERRORS when OUTPUT isn't JSON."
                            (codeql-xray-elapsed state) (- (float-time)
                                                           (codeql-xray-compiling state))
                            (codeql-xray-compiling state) nil)
-                     (codeql-xray-show state (codeql-xray--decode output errors)))))))))))
+                     (codeql-xray--compiled state (codeql-xray--decode output errors) sha1))))))))))
 
 (defun codeql-xray--costs-stale-p (state)
-  "Return non-nil when the costs of STATE come from a run of older code.
-That is, the query was saved after the run was requested."
-  (when-let* ((costs (codeql-xray-costs state))
-              (saved (codeql-xray-saved state))
-              (requested (plist-get (codeql-xray--costs-entry costs) :requested)))
-    (< requested saved)))
+  "Return non-nil when the costs of STATE come from a run of other code.
+That is code other than the one shown, by their SHA-1, or else when the
+query was saved after the run was requested."
+  (when-let* ((costs (codeql-xray-costs state)))
+    (let ((run (codeql--run-sha1 (codeql-xray--costs-entry costs)))
+          (shown (codeql-xray-shown-sha1 state)))
+      (if (and run shown)
+          (not (equal run shown))
+        (when-let* ((saved (codeql-xray-saved state))
+                    (requested (plist-get (codeql-xray--costs-entry costs) :requested)))
+          (< requested saved))))))
 
 (defun codeql-xray--header-line ()
   "Return the header line of an x-ray view."
@@ -14004,6 +14152,10 @@ That is, the query was saved after the run was requested."
                (push (concat (format "⏱ %s of %s" (codeql-xray--milliseconds cost)
                                      (codeql-xray--milliseconds (codeql-xray--costs-total costs)))
                              (if (plist-get (codeql-xray--costs-entry costs) :cold) " cold" "")
+                             (if (codeql-xray--costs-cached-p costs)
+                                 (format ", all cached (%s picks another run)"
+                                         (codeql-xray--command-key #'codeql-xray-choose-run))
+                               "")
                              (if-let* ((was (codeql-xray--view-cost-before view))
                                        (before (codeql-xray-before state)))
                                  (format ", %s %s of %s%s"
@@ -14018,10 +14170,23 @@ That is, the query was saved after the run was requested."
                                              " cold"
                                            ""))
                                "")
-                             (if (codeql-xray--costs-stale-p state)
-                                 (format " (a run before the last save: %s runs it again)"
-                                         (codeql-xray--command-key #'codeql-xray-run-query))
-                               ""))
+                             (cond ((not (codeql-xray--costs-stale-p state)) "")
+                                   ((and (codeql-xray-shown-sha1 state)
+                                         (codeql--run-sha1 (codeql-xray--costs-entry costs)))
+                                    (format " (a run of other code, not compiled: %s runs this code, %s picks another run)"
+                                            (codeql-xray--command-key #'codeql-xray-run-query)
+                                            (codeql-xray--command-key #'codeql-xray-choose-run)))
+                                   (t
+                                    (format " (a run before the last save: %s runs it again)"
+                                            (codeql-xray--command-key #'codeql-xray-run-query)))))
+                     parts))
+             (when (and (codeql-xray-shown-sha1 state)
+                        (not (equal (codeql-xray-shown-sha1 state) (codeql-xray-file-sha1 state))))
+               (push (format "the code of the run at %s, not the file's: %s compiles the file"
+                             (if-let* ((costs (codeql-xray-costs state)))
+                                 (codeql--hotspots-clock (codeql-xray--costs-entry costs))
+                               "?")
+                             (codeql-xray--command-key #'codeql-xray-recompile))
                      parts))))
       (push (format "%s %s"
                     (codeql-xray--command-key #'codeql-xray-other)
@@ -14335,8 +14500,9 @@ Or makes, in the last run of the query, see `codeql-performance-blowup'."
          (format "The steps and their counts are in the RA: %s goes there"
                  (codeql-xray--command-key #'codeql-xray-other)))
         (t
-         (format "No step of the last run counted tuples, as it read them from the cache: %s runs it cold"
-                 (codeql-xray--command-key #'codeql-xray-run-query-cold)))))
+         (format "No step of the run counted tuples, as it read them from the cache: %s runs it cold, %s picks another run"
+                 (codeql-xray--command-key #'codeql-xray-run-query-cold)
+                 (codeql-xray--command-key #'codeql-xray-choose-run)))))
 
 (defun codeql-xray--jump-hot (direction)
   "Go to the step making the most tuples after the one at point.
@@ -14472,13 +14638,17 @@ See `codeql-query-server-run-query-cold'."
     (with-current-buffer src
       (codeql-query-server-run-query-cold))))
 
-(defun codeql-xray-pin-baseline ()
+(defun codeql-xray-pin-baseline (&optional choose)
   "Pin the last run of the query as the baseline the later runs compare with.
 
-Or unpin it."
-  (interactive)
-  (let ((src (codeql-xray-src (car (codeql-xray--current)))))
-    (cond ((not (buffer-live-p src))
+Or unpin it.  With a prefix argument CHOOSE, choose the run to pin among
+the runs of the query, see `codeql-xray-choose-run'."
+  (interactive "P")
+  (let* ((state (car (codeql-xray--current)))
+         (src (codeql-xray-src state)))
+    (cond ((and choose (buffer-live-p src))
+           (codeql-performance-pin (codeql-xray--read-run state "Pin as the baseline: ")))
+          ((not (buffer-live-p src))
            (message "The query of this x-ray was killed, so it has no runs: %s closes the x-ray"
                          (codeql-xray--command-key #'codeql-xray-quit)))
           ((car (codeql--query-runs src))
@@ -14508,6 +14678,7 @@ Or unpin it."
     (define-key map (kbd "{") #'codeql-xray-previous-hot)
     (define-key map (kbd "H") #'codeql-query-hotspots)
     (define-key map (kbd "B") #'codeql-xray-pin-baseline)
+    (define-key map (kbd "R") #'codeql-xray-choose-run)
     (define-key map (kbd "P") #'codeql-xray-run-query-cold)
     (define-key map (kbd "o") #'codeql-xray-toggle-fold)
     (define-key map (kbd "g") #'codeql-xray-recompile)
@@ -14531,6 +14702,7 @@ Or unpin it."
                     "[h" #'codeql-xray-previous-hot
                     "H" #'codeql-query-hotspots
                     "B" #'codeql-xray-pin-baseline
+                    "R" #'codeql-xray-choose-run
                     "P" #'codeql-xray-run-query-cold
                     "o" #'codeql-xray-toggle-fold
                     "zo" #'codeql-xray-toggle-fold

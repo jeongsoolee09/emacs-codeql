@@ -292,7 +292,7 @@
     (insert "from int x\nwhere x in [1 .. 5]\nselect x\n")
     (setq-local transient-mark-mode t)
     (should (equal (codeql--query-provenance "/q/A.ql" nil)
-                   '(:kind file :path "/q/A.ql")))
+                   '(:kind file :path "/q/A.ql" :sha1 nil)))
     (goto-char (point-min))
     (forward-line 1)
     (set-mark (point))
@@ -3689,7 +3689,7 @@ As strings of their rows, texts and faces."
                   (setf (codeql-xray--view-hot (nth 1 (codeql-xray-views state))) nil)
                   (codeql-test--xray-goto ra 1)
                   (codeql-xray-next-hot)
-                  (should (string-match-p "\\`No step of the last run counted tuples.*runs it cold\\'" said))
+                  (should (string-match-p "\\`No step of the run counted tuples.*runs it cold, R picks another run\\'" said))
                   (setf (codeql-xray-costs state) nil)
                   (codeql-xray-previous-hot)
                   (should (string-match-p "\\`No counts of the steps: .* runs the query\\'" said))))))
@@ -4122,3 +4122,110 @@ As strings of their rows, texts and faces."
 
 (provide 'emacs-codeql-test)
 ;;; emacs-codeql-test.el ends here
+
+(ert-deftest codeql-test-xray-choose-run ()
+  "The x-ray shows the costs of a chosen run, with the code that run ran."
+  (codeql-test--with-xray (state src '("RA"))
+    (let* ((ra (codeql-test--xray-view state 0))
+           (path (buffer-file-name src))
+           (logs (list (make-temp-file "codeql-test-a") (make-temp-file "codeql-test-b")
+                       (make-temp-file "codeql-test-c")))
+           (run-a (list :query-path path :log-path (nth 0 logs) :cold t
+                        :provenance '(:kind file :sha1 "sha-a")
+                        :timestamp "Fri Nov 27 10:00:00 2026"))
+           (run-b (list :query-path path :log-path (nth 1 logs)
+                        :provenance '(:kind file :sha1 "sha-b")
+                        :timestamp "Fri Nov 27 10:05:00 2026"))
+           (run-c (list :query-path path :log-path (nth 2 logs)
+                        :provenance '(:kind file :sha1 "sha-c")
+                        :timestamp "Fri Nov 27 10:10:00 2026"))
+           (result-a (list :success t :DIL (vconcat codeql-test--xray-dil)
+                           :RA (vconcat codeql-test--xray-ra)))
+           (result-b (list :success t :DIL (vconcat codeql-test--xray-dil)
+                           :RA (vconcat codeql-test--xray-ra '("// edited"))))
+           (codeql-xray--kept nil)
+           (codeql--performance-baseline nil)
+           (picked nil)
+           (offered nil))
+      (unwind-protect
+          (cl-letf (((symbol-function 'codeql--evaluator-log-summary-async)
+                     (lambda (log-path callback)
+                       (funcall callback
+                                (list (if (equal log-path (nth 0 logs))
+                                          '(:predicateName "Deep::big/0#1" :millis 1200 :resultSize 5
+                                            :evaluationStrategy "COMPUTE_SIMPLE")
+                                        '(:predicateName "Deep::big/0#1" :millis 0 :resultSize 5
+                                          :evaluationStrategy "CACHE_HIT"))))))
+                    ((symbol-function 'completing-read)
+                     (lambda (_prompt collection &rest _)
+                       (setq offered (all-completions "" collection))
+                       (seq-find (lambda (c) (string-match-p picked c)) offered))))
+            ;; the file compiled, as run a ran it, then edited and compiled again
+            (codeql-xray--compiled state result-a "sha-a")
+            (codeql-xray--compiled state result-b "sha-b")
+            (with-current-buffer src
+              (setq codeql--completed-query-history (make-hash-table :test #'equal))
+              (puthash "a" run-a codeql--completed-query-history)
+              (puthash "b" run-b codeql--completed-query-history))
+            ;; the latest run read everything from the cache
+            (run-hook-with-args 'codeql-query-run-functions run-b)
+            (with-current-buffer ra
+              (should (string-match-p "⏱ <1 ms of <1 ms, all cached (R picks another run), was <1 ms of 1.2 s cold"
+                                      (codeql-xray--header-line))))
+            ;; the run before, whose code the x-ray compiled
+            (setq picked "earlier code, compiled")
+            (with-current-buffer ra
+              (should (equal (codeql-test--said (codeql-xray-choose-run))
+                             "Showing the costs of the run at 10:00:00 cold, with the DIL and RA of the code it ran")))
+            (should (equal offered
+                           '("1  10:05:00, latest, shown, the code of the file"
+                             "2  10:00:00 cold, earlier code, compiled")))
+            (should (= (codeql-xray--costs-total (codeql-xray-costs state)) 1200))
+            (should (equal (codeql-xray--of (codeql-xray-result state) "RA") (plist-get result-a :RA)))
+            (with-current-buffer ra
+              (let ((header (codeql-xray--header-line)))
+                (should (string-match-p "⏱ <1 ms of 1.2 s cold  ·" header))
+                (should-not (string-match-p "all cached\\|before the last save\\|other code" header))
+                (should (string-match-p "the code of the run at 10:00:00 cold, not the file's: g compiles the file"
+                                        header))))
+            ;; back to the latest run, and the file's code
+            (setq picked "latest")
+            (with-current-buffer ra (codeql-xray-choose-run))
+            (should (equal (codeql-xray--of (codeql-xray-result state) "RA") (plist-get result-b :RA)))
+            (with-current-buffer ra
+              (should-not (string-match-p "not the file's" (codeql-xray--header-line))))
+            ;; a run of code the x-ray never compiled
+            (with-current-buffer src
+              (puthash "c" run-c codeql--completed-query-history))
+            (setq picked "not compiled")
+            (with-current-buffer ra
+              (should (string-match-p "which ran earlier code the x-ray didn't compile"
+                                      (codeql-test--said (codeql-xray-choose-run))))
+              (should (string-match-p "a run of other code, not compiled: r runs this code, R picks another run"
+                                      (codeql-xray--header-line))))
+            (should (equal (codeql-xray--of (codeql-xray-result state) "RA") (plist-get result-b :RA)))
+            ;; choosing the baseline
+            (setq picked "10:00:00")
+            (with-current-buffer ra (codeql-xray-pin-baseline '(4)))
+            (should (eq codeql--performance-baseline run-a)))
+        (with-current-buffer src
+          (setq codeql--completed-query-history nil))
+        (mapc #'delete-file logs)))))
+
+(ert-deftest codeql-test-runs-record-the-code-they-ran ()
+  "A run of a query file records the SHA-1 of the file, as the x-ray keeps compilations by it."
+  (let ((file (make-temp-file "codeql-test" nil ".ql" "select 1\n")))
+    (unwind-protect
+        (with-temp-buffer
+          (should (equal (plist-get (codeql--query-provenance file nil) :sha1)
+                         (secure-hash 'sha1 "select 1\n")))
+          (let ((codeql-xray--kept nil)
+                (codeql-xray-kept-compilations 2))
+            (codeql-xray--keep file "1" 'one)
+            (codeql-xray--keep file "2" 'two)
+            (codeql-xray--keep file "1" 'one-again)
+            (codeql-xray--keep file "3" 'three)
+            (should (equal (mapcar #'cdr codeql-xray--kept) '(three one-again)))
+            (should (eq (codeql-xray--kept-result file "1") 'one-again))
+            (should-not (codeql-xray--kept-result file "2"))))
+      (delete-file file))))
