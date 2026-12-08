@@ -76,7 +76,13 @@ It then drops the **known noise**:
 
 `diff.sh` normalizes timings, clocks, dates, hashes, pids and temp names. What remains between two clean rounds is expected: hotspot rows with equal blowup reorder by timing, and text-property offsets in header lines shift when a timing number changes width. Use `diff.sh` to check that behavior didn't drift silently, e.g. a step that now returns `nil`, or different counts or positions. A finding is either a package bug or a harness bug. Fix harness bugs in `/tmp/cfg-pg` and run `save.sh`.
 
-Read the logs for **guesswork** as well, which `scan.sh` can't catch. The package's direction is "Keep the guesswork out of CodeQL development. See how your query works right in front of you." (README, "Direction"). So these are findings too:
+Read the logs for **guesswork** as well, which `scan.sh` can't catch. After each step, the logs have a `--- said: (...)` line: the echo-area messages the step produced (from `(demo-said)` in `demo.el`, truncated, with transport noise dropped). Read those as the user would: does each one say what happened and what to do next? Summarize them across a round with
+
+```sh
+LC_ALL=C grep -h -- '--- said:' /tmp/fp/N/*.log | sort | uniq -c | sort -rn
+```
+
+The package's direction is "Keep the guesswork out of CodeQL development. See how your query works right in front of you." (README, "Direction"). So these are findings too:
 - a step that does nothing and doesn't say why;
 - a message that doesn't say what to do next;
 - state that the user can't see, e.g. which server or database a buffer uses, or whether a run is stale;

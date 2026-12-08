@@ -5,7 +5,7 @@ PATH=/tmp/cfg-pg/bin:$PATH
 E=./e.sh
 ready() { for i in $(seq 1 60); do sleep 2; [ "$($E '(xd-ready)' 10)" = t ] && return 0; done; echo "TIMEOUT"; }
 newcosts() { for i in $(seq 1 120); do sleep 2; [ "$($E '(xp-new-costs)' 10)" = t ] && return 0; done; echo "TIMEOUT costs"; }
-errs() { echo "--- errors: $($E '(demo-errors)' 15 | grep -v 'File mode')"; }
+errs() { echo "--- errors: $($E '(demo-errors)' 15 | grep -v 'File mode')"; echo "--- said: $($E '(demo-said)' 15)"; }
 timeout 20 emacsclient -s ecql-cfg --eval '(kill-emacs)' >/dev/null 2>&1; sleep 3
 cp /tmp/cfg-pg/pack/XRay.ql.orig /tmp/cfg-pg/pack/XRay.ql
 ./rebuild.sh || exit 1
