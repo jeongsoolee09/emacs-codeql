@@ -4043,5 +4043,52 @@ As strings of their rows, texts and faces."
         (let ((evil-default-state 'emacs))
           (should (equal (codeql-xray--command-key #'codeql-xray-run-query) "r")))))))
 
+(ert-deftest codeql-test-xray-header-shows-stale-and-modified ()
+  "The header line tells when the query is modified, and when costs are stale."
+  (codeql-test--with-xray (state src '("RA"))
+    (let* ((ra (codeql-test--xray-view state 0))
+           (view (car (codeql-xray-views state))))
+      (setf (codeql-xray-costs state)
+            (codeql-xray--costs-create :total 1200 :entry '(:requested 100.0))
+            (codeql-xray--view-cost view) 1200)
+      (with-current-buffer ra
+        (should (string-match-p "⏱ 1.2 s of 1.2 s  ·" (codeql-xray--header-line)))
+        (should-not (string-match-p "modified\\|before the last save" (codeql-xray--header-line))))
+      ;; saved after the run was requested
+      (setf (codeql-xray-saved state) 200.0)
+      (with-current-buffer ra
+        (should (string-match-p "⏱ 1.2 s of 1.2 s (a run before the last save: r runs it again)"
+                                (codeql-xray--header-line))))
+      ;; a run requested after it
+      (setf (codeql-xray--costs-entry (codeql-xray-costs state)) '(:requested 300.0))
+      (with-current-buffer ra
+        (should-not (string-match-p "before the last save" (codeql-xray--header-line))))
+      (with-current-buffer src
+        (goto-char (point-max))
+        (insert "\n"))
+      (with-current-buffer ra
+        (should (string-match-p "modified: C-x C-s compiles it" (codeql-xray--header-line))))
+      (with-current-buffer src
+        (cl-letf (((symbol-function 'codeql-xray--compile) #'ignore))
+          (let ((before (float-time)))
+            (codeql-xray--source-saved)
+            (should (>= (codeql-xray-saved state) before))))))))
+
+(ert-deftest codeql-test-query-runs-record-when-they-were-requested ()
+  "Runs in the query history know when they were requested."
+  (codeql-test--with-query-buffer
+    (let* ((bqrs (make-temp-file "codeql-test" nil ".bqrs" "x"))
+           (outcome (list :status 'results :bqrs-path bqrs :query-path "/w/Q.ql"
+                          :requested 42.0 :buffer (current-buffer))))
+      (unwind-protect
+          (progn
+            (codeql--query-run-completed #'ignore outcome)
+            (should (equal (mapcar (lambda (key)
+                                     (plist-get (gethash key codeql--completed-query-history)
+                                                :requested))
+                                   (hash-table-keys codeql--completed-query-history))
+                           '(42.0))))
+        (delete-file bqrs)))))
+
 (provide 'emacs-codeql-test)
 ;;; emacs-codeql-test.el ends here

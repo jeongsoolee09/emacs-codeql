@@ -9166,6 +9166,7 @@ which becomes an `empty' one when the run has no results."
                :id ,(plist-get outcome :id)
                ,@(when (plist-get outcome :cold)
                    (list :cold t))
+               :requested ,(plist-get outcome :requested)
                ,@(when log-path
                    (list :log-path (and (file-exists-p log-path) log-path))))
              codeql--completed-query-history))))
@@ -9202,6 +9203,7 @@ HANDLER receives the outcome, see `codeql--query-result-handler'."
              :quick-eval ,quick-eval
              :provenance ,provenance
              :cold ,(plist-get provenance :cold)
+             :requested ,(float-time)
              :buffer ,buffer-context
              :src-filename ,src-filename
              :src-root ,codeql--database-source-archive-root
@@ -12180,10 +12182,11 @@ counts, the most tuples first."
 
 COSTS are those of the last run of the query, see `codeql-xray--costs',
 BEFORE those of the run before it.  REGIONED are the definitions with
-regions in the views."
+regions in the views.  SAVED is the `float-time' the query was last saved
+at since the x-ray opened, so costs of runs requested before are stale."
   src path module views defs users coded mapped blocks result error unused
   index peeks active compiling elapsed proc map-cache timer last gone costs before
-  regioned)
+  regioned saved)
 
 (defvar-local codeql-xray--state nil
   "The x-ray of the query of this buffer, or of the one it is a view of.")
@@ -13944,6 +13947,14 @@ Or a failed one with the message ERRORS when OUTPUT isn't JSON."
                            (codeql-xray-compiling state) nil)
                      (codeql-xray-show state (codeql-xray--decode output errors)))))))))))
 
+(defun codeql-xray--costs-stale-p (state)
+  "Return non-nil when the costs of STATE come from a run of older code.
+That is, the query was saved after the run was requested."
+  (when-let* ((costs (codeql-xray-costs state))
+              (saved (codeql-xray-saved state))
+              (requested (plist-get (codeql-xray--costs-entry costs) :requested)))
+    (< requested saved)))
+
 (defun codeql-xray--header-line ()
   "Return the header line of an x-ray view."
   (when-let* ((view codeql-xray--this-view)
@@ -13958,6 +13969,12 @@ Or a failed one with the message ERRORS when OUTPUT isn't JSON."
                            (length (codeql-xray--of (codeql-xray-blocks state) kind)))
                    parts)
              (push (format "%.1fs" (or (codeql-xray-elapsed state) 0)) parts)
+             (when (and (buffer-live-p (codeql-xray-src state))
+                        (buffer-modified-p (codeql-xray-src state)))
+               (push (format "modified: %s compiles it"
+                             (with-current-buffer (codeql-xray-src state)
+                               (substitute-command-keys "\\[save-buffer]")))
+                     parts))
              (let ((changed 0) (new 0)
                    (gone (or (codeql-xray--of (codeql-xray-gone state) kind) 0)))
                (dolist (m (codeql-xray--of (codeql-xray-mapped state) kind))
@@ -13986,6 +14003,10 @@ Or a failed one with the message ERRORS when OUTPUT isn't JSON."
                                          (if (plist-get (codeql-xray--costs-entry before) :cold)
                                              " cold"
                                            ""))
+                               "")
+                             (if (codeql-xray--costs-stale-p state)
+                                 (format " (a run before the last save: %s runs it again)"
+                                         (codeql-xray--command-key #'codeql-xray-run-query))
                                ""))
                      parts))))
       (push (format "%s %s"
@@ -14595,11 +14616,14 @@ And follow the relation of the block at point across the views."
                         (eq (buffer-local-value 'codeql-xray--state (codeql-xray-src state))
                             state))
                (codeql-xray--remap state)
-               (codeql-xray--render state)))))))
+               (codeql-xray--render state)
+               ;; "modified" in the header lines
+               (codeql-xray--update-header-lines state)))))))
 
 (defun codeql-xray--source-saved ()
   "Compile the saved query again."
   (when codeql-xray--state
+    (setf (codeql-xray-saved codeql-xray--state) (float-time))
     (codeql-xray--compile codeql-xray--state)))
 
 (defun codeql-xray--source-killed ()
