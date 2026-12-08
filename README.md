@@ -200,7 +200,7 @@ In org documents, `#+begin_src codeql` and `#+begin_src ql` blocks use this mode
 
 #### Database selection
 
-You can register a database for your current project with `M-x codeql-query-server-register-database`, or `d` on the control panel. Start a query server first, with `M-x codeql-query-server-start` or `s` on the control panel. If a database is active in another query buffer, it will automatically be deregistered there and registered for your current buffer.
+You can register a database for your current project with `M-x codeql-query-server-register-database`, or `d` on the control panel. Start a query server first, with `M-x codeql-query-server-start` or `s` on the control panel. If a database is active in another query buffer, it will automatically be deregistered there and registered for your current buffer. Registering is asynchronous: a query run requested meanwhile waits for it and starts once the database is registered, other commands say it is still registering, and a failed registration says why and that the waiting run didn't start.
 
 Database selection is per project by default (see [Sharing a query server](#sharing-a-query-server-across-query-and-library-files)), and you can run as many concurrent query projects as you have resources available.
 
@@ -382,6 +382,8 @@ The `Query Source` section of variant analysis results holds the whole query as 
 #### Query performance
 
 Each query run writes a structured evaluator log next to its results (set `codeql-evaluator-log` to `nil` to turn this off; it needs query-server2). `codeql-query-performance` (`t` in `codeql-command-map`) summarizes the log of a run from the query history with `codeql generate log-summary` and lists the predicates that were computed, the slowest first, in an org table with their time, tuple count, number of iterations and evaluation strategy. The header shows the total evaluation time and how many predicates came from the cache. Predicate names link to their definitions, `C-c C-a` shows the relational algebra of the predicate at point together with its iteration deltas, and the table can be sorted by any column with `org-table-sort-lines` (`C-c ^`). Only the `codeql-performance-max-predicates` (default: 300) slowest predicates are listed.
+
+From code, `codeql-query-performance` also takes the outcome of a run (see [Scripting](#scripting-and-automation)), the key of a run in the query history of any query buffer, or nil for the newest run of the current buffer, and returns the buffer of the table. A key that matches no run says which key the newest run has.
 
 `codeql-query-performance-compare` (`T`) matches the computed predicates of two runs by name and lists the time and tuples of each run, the largest difference in time first. Predicates that were taken from the cache in one of the runs show `-` for that run.
 
@@ -608,6 +610,23 @@ In the x-ray columns:
 | `q` | `q` | close the x-ray |
 
 The keys the x-ray names in its messages and header lines, like `p runs the query`, are those of the columns' evil state when evil is on, and the plain ones otherwise.
+
+### Scripting and automation
+
+Scripts, such as an agent driving Emacs through `emacsclient`, can follow query runs without watching `*Messages*`:
+
+- `codeql-query-run-finished-functions` is called with the outcome of every query run, once its results are shown: a plist whose `:status` is `results`, `empty` or `error`, with the `:query-path`, the `:db-path`, the `:message` of an error, the `:log-path` of the evaluator log, and the `:history-entry` key of a run with results. `codeql-last-query-run` holds the latest outcome.
+- `codeql-query-run-wait` waits for the next run to end and returns its outcome, or nil after a timeout (600 seconds by default). Start the run and wait in the same evaluation:
+
+  ```elisp
+  (with-current-buffer "Query.ql"
+    (codeql-query-server-run-query)
+    (plist-get (codeql-query-run-wait) :status))
+  ```
+
+- `codeql-query-run-functions` is called earlier, as soon as an evaluation completed and before its results are read; failed runs don't call it. The x-ray uses it.
+- `codeql-query-server-register-database` takes a callback, called with non-nil once the database is registered and nil when registering failed; runs requested meanwhile wait for it anyway.
+- `codeql-query-performance` takes an outcome, see [Query performance](#query-performance).
 
 ### Commands
 

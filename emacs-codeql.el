@@ -1250,6 +1250,44 @@ Provides backwards references into the AST buffer from the source file.")
 (defvar-local codeql--dbscheme nil)
 
 ;; this expects to run inside a query buffer-local context
+(defvar-local codeql--database-registering nil
+  "The database this buffer is registering with its query server, if any.")
+
+(defvar-local codeql--database-pending nil
+  "Functions to call once the registration of the database has ended.
+Each is called with non-nil when the database was registered, nil when
+registering it failed.")
+
+(defun codeql--database-registration-ended (buffer ok &optional reason)
+  "End the registration of the database of BUFFER, which OK says succeeded.
+
+Call the functions waiting for it.  REASON says why it failed."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (let ((database codeql--database-registering)
+            (pending (reverse codeql--database-pending)))
+        (setq codeql--database-registering nil
+              codeql--database-pending nil)
+        (unless ok
+          (message "Couldn't register %s%s%s" database
+                   (if reason (format ": %s" reason) "")
+                   (if (cdr pending) (format "; %d waiting runs didn't start" (length pending))
+                     (if pending "; the waiting run didn't start" ""))))
+        (dolist (fn pending)
+          (with-demoted-errors "Error after registering the database: %S"
+            (funcall fn ok)))))))
+
+(defun codeql--when-database-registered (fn)
+  "Call FN with non-nil now, or once the database registering ends.
+
+When the current buffer is registering a database, FN waits for it, and
+is called with nil if that fails."
+  (if codeql--database-registering
+      (progn
+        (push fn codeql--database-pending)
+        (message "Waiting for %s to register, then running" codeql--database-registering))
+    (funcall fn t)))
+
 (defun codeql--reset-database-state ()
   "Clear out all the buffer-local database state."
   (cl-assert (eq major-mode 'ql-tree-sitter-mode))
@@ -2062,8 +2100,13 @@ When it can't, say why, since result locations then don't open."
       nil
     t))
 
-(defun codeql-query-server-register-database (database-path)
-  "Register a database with the query server."
+(defun codeql-query-server-register-database (database-path &optional callback)
+  "Register a database with the query server.
+
+DATABASE-PATH is a database directory or a database archive.  Queries
+run while the database registers wait for it.  CALLBACK, when given, is
+called with non-nil once the database is registered, or nil when
+registering it failed."
   (interactive (list (read-file-name "Database or database archive: " nil default-directory t)))
   (cl-assert (eq major-mode 'ql-tree-sitter-mode) t)
 
@@ -2101,6 +2144,9 @@ When it can't, say why, since result locations then don't open."
           (codeql-query-server-deregister-database codeql--database-dataset-folder database-path))))
 
     (message "Registering: %s" database-dataset-folder)
+    (setq codeql--database-registering database-path)
+    (when callback
+      (push callback codeql--database-pending))
 
     (cond
      ;; legacy query-server
@@ -2139,10 +2185,13 @@ When it can't, say why, since result locations then don't open."
              (message "Registered: %s" database-dataset-folder)
              ;; might change codeql--active-database semantics at some point
              ;; so use the database path value we _KNOW_ is legit
-             (codeql--database-extract-source-archive-zip database-path))))
+             (codeql--database-extract-source-archive-zip database-path)
+             (codeql--database-registration-ended buffer t))))
        :error-fn
-       (jsonrpc-lambda (&key code message data &allow-other-keys)
-         (message "Error %s: %s\n%s\n" code message data))
+       (let ((buffer (current-buffer)))
+         (jsonrpc-lambda (&key code message data &allow-other-keys)
+           (codeql--database-registration-ended
+            buffer nil (format "%s %s%s" code message (if data (format " %s" data) "")))))
        ;; synchronize to only register when deregister has completed in global state
        :deferred :evaluation/registerDatabases))
 
@@ -2167,6 +2216,7 @@ When it can't, say why, since result locations then don't open."
              (&rest params)
            (let ((errors (codeql--query-server2-handle-message params)))
              (when errors
+               (codeql--database-registration-ended buffer nil errors)
                (error errors)))
            (with-current-buffer buffer
              ;; global addition can be asynchronous, so we do that on success only
@@ -2184,10 +2234,13 @@ When it can't, say why, since result locations then don't open."
              (message "Registered: %s" database-dataset-folder)
              ;; might change codeql--active-database semantics at some point
              ;; so use the database path value we _KNOW_ is legit
-             (codeql--database-extract-source-archive-zip database-path))))
+             (codeql--database-extract-source-archive-zip database-path)
+             (codeql--database-registration-ended buffer t))))
        :error-fn
-       (jsonrpc-lambda (&key code message data &allow-other-keys)
-         (message "Error %s: %s\n%s\n" code message data))
+       (let ((buffer (current-buffer)))
+         (jsonrpc-lambda (&key code message data &allow-other-keys)
+           (codeql--database-registration-ended
+            buffer nil (format "%s %s%s" code message (if data (format " %s" data) "")))))
        ;; synchronize to only register when deregister has completed in global state
        :deferred :evaluation/registerDatabases)))))
 
@@ -9110,9 +9163,51 @@ a stale one."
     ('error
      (message "%s" (plist-get outcome :message)))))
 
+(defvar codeql-query-run-finished-functions nil
+  "Functions called with the outcome of each query run, once it has ended.
+
+Unlike `codeql-query-run-functions', these are called for every run
+however it ended, after its results are shown.  The outcome is a plist,
+see `codeql--query-result-handler', whose :status is `results', `empty'
+or `error'.  For runs with results, :history-entry is the key of the
+run in the query history, which `codeql-query-performance' takes.
+
+See also `codeql-query-run-wait', which waits for the next outcome.")
+
+(defvar codeql-last-query-run nil
+  "The outcome of the query run that ended last.
+See `codeql-query-run-finished-functions'.")
+
 (defun codeql--query-run-report (handler outcome)
-  "Hand the OUTCOME of a query run to HANDLER, or show it when that is nil."
-  (funcall (or handler #'codeql--query-run-show) outcome))
+  "Hand the OUTCOME of a query run to HANDLER, or show it when that is nil.
+
+Then run `codeql-query-run-finished-functions' with it."
+  (unwind-protect
+      (funcall (or handler #'codeql--query-run-show) outcome)
+    (setq codeql-last-query-run outcome)
+    (run-hook-with-args 'codeql-query-run-finished-functions outcome)))
+
+(defun codeql-query-run-wait (&optional timeout)
+  "Wait for the next query run to end, and return its outcome.
+
+The outcome is a plist, see `codeql-query-run-finished-functions'.
+Return nil when no run ends within TIMEOUT seconds (default 600).  Meant
+for scripts, e.g. through emacsclient, which start a run and wait for it
+in the same evaluation:
+
+  (with-current-buffer \"Query.ql\"
+    (codeql-query-server-run-query)
+    (plist-get (codeql-query-run-wait) :status))"
+  (let* ((outcome nil)
+         (done nil)
+         (deadline (+ (float-time) (or timeout 600)))
+         (hook (lambda (o) (setq outcome o done t))))
+    (add-hook 'codeql-query-run-finished-functions hook)
+    (unwind-protect
+        (while (and (not done) (< (float-time) deadline))
+          (accept-process-output nil 0.1))
+      (remove-hook 'codeql-query-run-finished-functions hook))
+    outcome))
 
 (defun codeql--query-run-failed (handler buffer-context message &rest properties)
   "Report to HANDLER that the run requested in BUFFER-CONTEXT failed with MESSAGE.
@@ -9124,9 +9219,12 @@ PROPERTIES are added to the outcome, see `codeql--query-result-handler'."
 (defvar codeql-query-run-functions nil
   "Functions called with the outcome of each query run that completed.
 
-The outcome is a plist, see `codeql--query-result-handler', with the
-:query-path of the query, whether it was a :quick-eval, whether it was
-:cold, and the :log-path of its evaluator log.")
+They are called as soon as the evaluation completed, before its results
+are read; runs that failed don't call them.  The outcome is a plist, see
+`codeql--query-result-handler', with the :query-path of the query,
+whether it was a :quick-eval, whether it was :cold, and the :log-path of
+its evaluator log.  To learn how every run ended, failed ones too, use
+`codeql-query-run-finished-functions'.")
 
 (defun codeql--query-run-completed (handler outcome)
   "Record the query run of OUTCOME in query history and report it to HANDLER.
@@ -9151,14 +9249,16 @@ which becomes an `empty' one when the run has no results."
           (unless codeql--completed-query-history
             (setq codeql--completed-query-history (make-hash-table :test #'equal))
             (codeql--query-server-sync-state))
-          (let ((timestamp (current-time-string))
-                (log-path (plist-get outcome :log-path)))
+          (let* ((timestamp (current-time-string))
+                 (log-path (plist-get outcome :log-path))
+                 (entry (format "[%s] %s [%s]"
+                                timestamp
+                                (codeql--query-run-history-name
+                                 query-path (plist-get outcome :quick-eval) (plist-get outcome :provenance))
+                                (codeql-query-server-active-database))))
+            (setq outcome (plist-put (copy-sequence outcome) :history-entry entry))
             (puthash
-             (format "[%s] %s [%s]"
-                     timestamp
-                     (codeql--query-run-history-name
-                      query-path (plist-get outcome :quick-eval) (plist-get outcome :provenance))
-                     (codeql-query-server-active-database))
+             entry
              `(;; align
                :quick-eval ,(plist-get outcome :quick-eval)
                :provenance ,(plist-get outcome :provenance)
@@ -9494,6 +9594,9 @@ outcome, see `codeql--query-result-handler'."
 
 That is, it has a query server and an active database."
   (codeql--require-query-server)
+  (when (and codeql--database-registering (not codeql--active-database))
+    (user-error "%s is still registering with the query server; try again once it says Registered"
+                codeql--database-registering))
   (unless codeql--active-database
     (user-error "%s"
                 (substitute-command-keys
@@ -9505,7 +9608,9 @@ That is, it has a query server and an active database."
 With QUICK-EVAL, quick evaluate the region or what is at point even when
 no region is active, see `codeql--query-target'."
   (interactive)
-  (codeql--require-database)
+  (if codeql--database-registering
+      (codeql--require-query-server)
+    (codeql--require-database))
   ;; init the query history if need be
   (unless codeql--completed-query-history
     (setq codeql--completed-query-history (make-hash-table :test #'equal)))
@@ -9527,7 +9632,18 @@ no region is active, see `codeql--query-target'."
                        (substitute-command-keys "\\[save-buffer]")))
           ((buffer-modified-p)
            (message "Running the saved query: its unsaved edits aren't part of this run")))
-    (codeql--query-server-run-query-from-path query-path quick-eval)))
+    (let ((buffer (current-buffer))
+          (handler codeql--query-result-handler)
+          (cold codeql--query-run-cold)
+          (provenance (codeql--query-provenance query-path quick-eval)))
+      (codeql--when-database-registered
+       (lambda (registered)
+         (when (and registered (buffer-live-p buffer))
+           (with-current-buffer buffer
+             (let ((codeql--query-result-handler handler)
+                   (codeql--query-run-cold cold))
+               (codeql--query-server-run-query-from-path
+                query-path quick-eval nil nil nil provenance)))))))))
 
 (defun codeql-database-clear-cache (&optional callback)
   "Clear the evaluation cache of the database in the query server.
@@ -9917,6 +10033,32 @@ And what to do about it."
         (t
          "No run in the history has an evaluator log; only query-server2 writes them")))
 
+(defun codeql--performance-entry-data (entry)
+  "Return the query history data of ENTRY, see `codeql-query-performance'."
+  (cond
+   ((consp entry) entry)
+   ((null entry)
+    (codeql--require-query-buffer)
+    (let ((newest (car (codeql--performance-history-entries))))
+      (unless newest
+        (user-error "%s" (codeql--no-performance-entries-message)))
+      (gethash newest codeql--completed-query-history)))
+   ((and (eq major-mode 'ql-tree-sitter-mode)
+         codeql--completed-query-history
+         (gethash entry codeql--completed-query-history)))
+   ((seq-some (lambda (buffer)
+                (let ((history (buffer-local-value 'codeql--completed-query-history buffer)))
+                  (and (hash-table-p history) (gethash entry history))))
+              (seq-filter (lambda (buffer)
+                            (eq (buffer-local-value 'major-mode buffer) 'ql-tree-sitter-mode))
+                          (buffer-list))))
+   (t
+    (user-error "No run in the query history is %S%s" entry
+                (if-let ((keys (and (eq major-mode 'ql-tree-sitter-mode)
+                                    (codeql--performance-history-entries))))
+                    (format "; the newest of this buffer is %S" (car keys))
+                  "")))))
+
 (defun codeql--read-performance-history-entry (prompt &optional exclude)
   "Read a query history key with an evaluator log with PROMPT, other than EXCLUDE."
   (let ((keys (remove exclude (codeql--performance-history-entries))))
@@ -9994,16 +10136,24 @@ links to its definition, and `codeql-performance-show-ra' shows the
 relational algebra it was evaluated with.  Sort the table with
 `org-table-sort-lines'.
 
+ENTRY is the key of the run in the query history of the current buffer,
+or of any QL buffer; or the outcome of the run, a plist with its
+:log-path and :query-path, as `codeql-query-run-wait' returns; or nil
+for the most recent run of the current buffer with an evaluator log.
+Return the buffer of the table.
+
 Interactively, prompt for a run, defaulting to the most recent one."
   (interactive
    (progn
-     (cl-assert (eq major-mode 'ql-tree-sitter-mode) t)
+     (codeql--require-query-buffer)
      (list (codeql--read-performance-history-entry "Query performance of: "))))
-  (cl-assert (eq major-mode 'ql-tree-sitter-mode) t)
-  (let* ((data (or (gethash entry codeql--completed-query-history)
-                   (user-error "Unknown query history entry")))
+  (let* ((data (codeql--performance-entry-data entry))
+         (entry (if (stringp entry) entry
+                  (or (plist-get data :history-entry)
+                      (plist-get data :query-path))))
          (log-path (or (plist-get data :log-path)
-                       (user-error "%s has no evaluator log" entry)))
+                       (user-error "%s has no evaluator log: %s" entry
+                                   (codeql--no-performance-entries-message))))
          (events (codeql--evaluator-log-summary log-path))
          (computed (codeql--performance-computed-events events))
          (shown (seq-take computed codeql-performance-max-predicates))
@@ -10036,7 +10186,8 @@ Interactively, prompt for a run, defaulting to the most recent one."
                shown))
       (goto-char (point-min))
       (set-buffer-modified-p nil))
-    (switch-to-buffer-other-window buffer)))
+    (switch-to-buffer-other-window buffer)
+    buffer))
 
 (defun codeql--performance-predicate-at-point ()
   "Return the name of the predicate in the table row at point, if any."

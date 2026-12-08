@@ -4120,5 +4120,130 @@ As strings of their rows, texts and faces."
     (set-buffer-modified-p nil)
     (setq buffer-file-name nil)))
 
+;;; Automation: waiting for runs and databases
+
+(defmacro codeql-test--with-registration (requests &rest body)
+  "Run BODY with registering databases stubbed out.
+
+Registration requests push (SUCCESS-FN . ERROR-FN) onto REQUESTS."
+  (declare (indent 1) (debug t))
+  `(cl-letf (((symbol-function 'codeql--database-info)
+              (lambda (path)
+                (json-parse-string
+                 (format "{\"languages\":[\"javascript\"],\"datasetFolder\":\"%s/db-javascript\"}" path)
+                 :object-type 'alist)))
+             ((symbol-function 'codeql--query-server-current-or-error) (lambda () 'server))
+             ((symbol-function 'codeql--query-server-next-progress-id) (lambda () 1))
+             ((symbol-function 'codeql--query-server2-handle-message) #'ignore)
+             ((symbol-function 'codeql--file-truename) #'identity)
+             ((symbol-function 'codeql--active-datasets-get) #'ignore)
+             ((symbol-function 'codeql--active-datasets-add) #'ignore)
+             ((symbol-function 'codeql--database-history-add) #'ignore)
+             ((symbol-function 'codeql--query-server-sync-state) #'ignore)
+             ((symbol-function 'codeql--database-extract-source-archive-zip) #'ignore)
+             ((symbol-function 'jsonrpc-async-request)
+              (lambda (_connection _method _params &rest args)
+                (push (cons (plist-get args :success-fn) (plist-get args :error-fn))
+                      ,requests))))
+     (let ((codeql-query-server "query-server2"))
+       ,@body)))
+
+(ert-deftest codeql-test-runs-wait-for-the-database-to-register ()
+  "A run requested while the database registers starts once it is registered."
+  (codeql-test--with-query-buffer
+    (setq buffer-file-name (expand-file-name "Waits.ql" temporary-file-directory)
+          codeql--query-server 'server)
+    (let ((requests nil)
+          (ran nil)
+          (registered nil))
+      (codeql-test--with-registration requests
+        (cl-letf (((symbol-function 'codeql--query-server-run-query-from-path)
+                   (lambda (path &rest _) (push (list path codeql--active-database) ran))))
+          (codeql-query-server-register-database "/dbs/a" (lambda (ok) (push ok registered)))
+          (should (equal (codeql-test--said (codeql-query-server-run-query))
+                         "Waiting for /dbs/a to register, then running"))
+          (should-not ran)
+          ;; other commands say why they can't act yet
+          (should (string-match-p "\\`/dbs/a is still registering"
+                                  (cadr (should-error (codeql--require-database)
+                                                      :type 'user-error))))
+          (funcall (car (pop requests)) nil)
+          (should (equal ran `((,buffer-file-name "/dbs/a"))))
+          (should (equal registered '(t)))
+          (should-not codeql--database-registering)
+          ;; a failed registration says so, and that the run didn't start
+          (codeql-query-server-register-database "/dbs/b")
+          (codeql-query-server-run-query)
+          (should (string-match-p
+                   "\\`Couldn’t register /dbs/b: -1 no such database; the waiting run didn.t start"
+                   (codeql-test--said
+                    (funcall (cdr (pop requests)) (list :code -1 :message "no such database")))))
+          (should (= (length ran) 1))
+          (should-not codeql--database-registering))))
+    (setq buffer-file-name nil)))
+
+(ert-deftest codeql-test-run-wait-returns-how-the-run-ended ()
+  "`codeql-query-run-wait' returns the outcome of the next run, failed ones too."
+  (codeql-test--with-query-buffer
+    (let ((buffer (current-buffer))
+          (codeql-query-run-finished-functions nil)
+          (codeql-last-query-run nil))
+      (run-at-time 0.2 nil (lambda ()
+                             (codeql--query-run-failed #'ignore buffer "boom"
+                                                       :query-path "/w/Q.ql")))
+      (let ((outcome (codeql-query-run-wait 10)))
+        (should (eq (plist-get outcome :status) 'error))
+        (should (equal (plist-get outcome :message) "boom"))
+        (should (eq codeql-last-query-run outcome)))
+      (should-not codeql-query-run-finished-functions)
+      (should-not (codeql-query-run-wait 0.2)))))
+
+(ert-deftest codeql-test-completed-runs-name-their-history-entry ()
+  "The outcome of a run with results has the key of its query history entry."
+  (codeql-test--with-query-buffer
+    (let* ((bqrs (make-temp-file "codeql-test" nil ".bqrs" "x"))
+           (reported nil)
+           (outcome (list :status 'results :bqrs-path bqrs :query-path "/w/Q.ql"
+                          :buffer (current-buffer))))
+      (unwind-protect
+          (cl-letf (((symbol-function 'codeql-query-server-active-database) (lambda () "/dbs/a")))
+            (codeql--query-run-completed (lambda (o) (setq reported o)) outcome)
+            (should (equal (hash-table-keys codeql--completed-query-history)
+                           (list (plist-get reported :history-entry)))))
+        (delete-file bqrs)))))
+
+(ert-deftest codeql-test-query-performance-from-code ()
+  "`codeql-query-performance' takes an outcome, a key of any buffer, or nothing."
+  (let* ((log (make-temp-file "codeql-test" nil ".log" "x"))
+         (events '((:predicateName "A::slow/0#aaaaaaaa" :millis 900 :resultSize 10
+                    :evaluationStrategy "COMPUTE_SIMPLE")))
+         (run (list :log-path log :query-path "/w/Q.ql" :timestamp "Mon Dec  8 10:00:00 2026"))
+         (key "[Mon Dec  8 10:00:00 2026] Q.ql [/dbs/a]"))
+    (unwind-protect
+        (cl-letf (((symbol-function 'codeql--evaluator-log-summary) (lambda (_) events)))
+          (codeql-test--with-query-buffer
+            (setq codeql--completed-query-history (make-hash-table :test #'equal))
+            (puthash key run codeql--completed-query-history)
+            (let ((query-buffer (current-buffer)))
+              (with-temp-buffer
+                ;; an outcome, anywhere
+                (with-current-buffer (codeql-query-performance
+                                      (append (list :history-entry key) run))
+                  (should (string-match-p (regexp-quote (concat "Query performance of " key))
+                                          (buffer-string)))
+                  (should (string-match-p "A::slow" (buffer-string))))
+                ;; the key of a run of another buffer
+                (should (bufferp (codeql-query-performance key)))
+                ;; a key that doesn't match says which one would
+                (with-current-buffer query-buffer
+                  (should (string-match-p (concat "\\`No run in the query history is \"\\[nope\\]\"; "
+                                                  "the newest of this buffer is " (regexp-quote (format "%S" key)))
+                                          (cadr (should-error (codeql-query-performance "[nope]")
+                                                              :type 'user-error))))
+                  ;; nothing: the newest run
+                  (with-current-buffer (codeql-query-performance nil)
+                    (should (string-match-p "A::slow" (buffer-string)))))))))
+      (delete-file log))))
+
 (provide 'emacs-codeql-test)
 ;;; emacs-codeql-test.el ends here
