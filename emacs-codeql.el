@@ -9135,6 +9135,48 @@ a stale one."
       (when (re-search-forward "^name:[ \t]*\"?\\([^\"\n#]+?\\)\"?[ \t]*$" nil t)
         (match-string 1)))))
 
+(defun codeql--database-holders (db-dir &optional except)
+  "Return the query servers, other than EXCEPT, that have DB-DIR registered.
+They are a list of (SERVER . BUFFERS), BUFFERS being the QL buffers that
+use SERVER with DB-DIR as their active database."
+  (let ((db (file-name-as-directory (file-truename db-dir)))
+        (holders nil))
+    (dolist (buffer (codeql--ql-buffers))
+      (let ((server (buffer-local-value 'codeql--query-server buffer))
+            (active (buffer-local-value 'codeql--active-database buffer)))
+        (when (and server active (not (eq server except))
+                   (equal (file-name-as-directory (file-truename active)) db))
+          (push buffer (alist-get server holders)))))
+    (nreverse holders)))
+
+(defun codeql--database-lock-hints (lock)
+  "Return what a run failing on the cache LOCK file of a database means.
+The database is registered in another query server, or open in another
+process."
+  (let* ((db (directory-file-name
+              (file-name-directory
+               (directory-file-name
+                (file-name-directory
+                 (directory-file-name
+                  (file-name-directory
+                   (directory-file-name (file-name-directory lock)))))))))
+         (holders (and (file-directory-p db)
+                       (codeql--database-holders db codeql--query-server))))
+    (list
+     (format "The cache of the database %s is open in another query server; only one query server at a time can use a database."
+             (abbreviate-file-name db))
+     (if holders
+         (format "It is registered in the query server of %s. Deregister it there, stop that server (M-x codeql-query-servers), or register a copy of the database here."
+                 (mapconcat
+                  (lambda (holder)
+                    (let ((names (mapcar #'buffer-name
+                                         (seq-remove (lambda (b) (buffer-local-value 'codeql--query-server-holder b))
+                                                     (cdr holder)))))
+                      (if names (string-join names ", ") "a hidden holder buffer")))
+                  holders "; and of "))
+       (format "No query server of this Emacs has it registered: another process has it open, e.g. another Emacs, VS Code or a codeql command. Stop it, or register a copy of the database here. If no such process is left, deleting %s frees it."
+               (abbreviate-file-name lock))))))
+
 (defun codeql--run-error-hints (message query-path quick-eval &optional provenance)
   "Return what the error MESSAGE of a run of QUERY-PATH likely means, as lines.
 QUICK-EVAL is non-nil for a quick evaluation, and PROVENANCE describes
@@ -9166,6 +9208,10 @@ what ran, see `codeql--query-provenance'."
                           (codeql--quick-eval-choose-pack-key))
                   hints))
            (t (push "Add the model pack to this pack's dependencies." hints))))))
+    (when (string-match "cache directory is already locked by another running process\\(?:.\\|\n\\)*?The lock file is located at \\([^\n]+\\)"
+                        message)
+      (setq hints (append (reverse (codeql--database-lock-hints (match-string 1 message)))
+                          hints)))
     (nreverse hints)))
 
 (defun codeql--query-run-show-error (outcome)
@@ -9212,7 +9258,12 @@ which a canceled run doesn't open."
             (goto-char (point-min))))
         (display-buffer buffer '(nil (inhibit-same-window . t)))
         (message "%s (the error is in %s)"
-                 (car (split-string text "\n")) (buffer-name buffer))))))
+                 (let ((first (car (split-string text "\n"))))
+                   ;; the server's own first line can say nothing, e.g. for a locked cache
+                   (if (and hints (string-match-p "Internal error\\.?\\'" first))
+                       (car hints)
+                     first))
+                 (buffer-name buffer))))))
 
 (defun codeql--run-error-superseded (query-path)
   "Note in the error buffer of QUERY-PATH, if any, that a later run completed."

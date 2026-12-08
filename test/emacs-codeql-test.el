@@ -4315,3 +4315,43 @@ both, and a library `other' without data extensions of its own."
                               "/w/lib/Lib.qll" t
                               '(:pack-context (:root "/w/q/" :name "qe/q" :extension-packs nil)))
                              "\n")))))
+
+(ert-deftest codeql-test-run-error-locked-database-cache ()
+  "A run failing on a locked database cache says which query server holds it."
+  (let* ((db (file-name-as-directory (make-temp-file "codeql-test-db" t)))
+         (lock (concat db "db-javascript/default/cache/.lock"))
+         (text (concat "Error -32603: Internal error.\n"
+                       "java.util.concurrent.CompletionException: Error initializing the IMB disk cache: "
+                       "the cache directory is already locked by another running process. Only one instance "
+                       "of the IMB can access a cache directory at a time. The lock file is located at "
+                       lock "\n(eventual cause: OverlappingFileLockException)\n\tat java.base/...\n"))
+         (holder (generate-new-buffer "Holder.ql"))
+         (error-name "* codeql-run-error:A.ql *"))
+    (make-directory (file-name-directory lock) t)
+    (unwind-protect
+        (codeql-test--with-query-buffer
+          (setq codeql--query-server 'mine)
+          ;; nobody else has it registered: another process holds it
+          (let ((hints (string-join (codeql--run-error-hints text "/q/A.ql" nil) "\n")))
+            (should (string-match-p "only one query server at a time can use a database" hints))
+            (should (string-match-p "No query server of this Emacs has it registered" hints))
+            (should (string-match-p "deleting .*cache/\\.lock frees it" hints)))
+          ;; another query server of this Emacs has it registered
+          (with-current-buffer holder
+            (setq major-mode 'ql-tree-sitter-mode)
+            (setq-local codeql--query-server 'theirs)
+            (setq-local codeql--active-database db))
+          (let ((hints (string-join (codeql--run-error-hints text "/q/A.ql" nil) "\n")))
+            (should (string-match-p "registered in the query server of Holder\\.ql" hints)))
+          ;; the echo area says that, rather than "Internal error."
+          (let ((said (codeql-test--said
+                       (codeql--query-run-show-error
+                        (list :status 'error :message text :query-path "/q/A.ql"
+                              :db-path db :buffer (current-buffer))))))
+            (should (string-match-p "\\`The cache of the database .* is open in another query server" said))
+            (should (string-match-p "the error is in \\* codeql-run-error:A\\.ql \\*" said)))
+          (setq codeql--query-server nil))
+      (when (get-buffer error-name) (kill-buffer error-name))
+      (with-current-buffer holder (setq codeql--query-server nil))
+      (kill-buffer holder)
+      (delete-directory db t))))
