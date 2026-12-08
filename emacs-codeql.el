@@ -1153,41 +1153,21 @@ If optional MARKER, return a marker instead"
              (message "ERROR: Query was canceled"))))))
 
 (defun codeql--query-server2-handle-message (&rest params)
-  "Handle SERVER's message from PARAMS."
-  (cl-destructuring-bind ((&key
-                           resultType
-                           queryId
-                           evaluationTime
-                           message
-                           &allow-other-keys))
-      params
-    (cond ((eql resultType 0)
-           '())
-          ((eql resultType 1)
-           ;; oh the joys of function binding vs variable binding :P
-           (if message
-               (message message)
-             (message "ERROR: Other")))
-          ((eql resultType 2)
-           (if message
-               (message message)
-             (message "ERROR: Compilation")))
-          ((eql resultType 3)
-           (if message
-               (message message)
-             (message "ERROR: OOM")))
-          ((eql resultType 4)
-           (if message
-               (message message)
-             (message "ERROR: Query Canceled")))
-          ((eql resultType 5)
-           (if message
-               (message message)
-             (message "ERROR: DB Scheme mismatch")))
-          ((eql resultType 6)
-           (if message
-               (message message)
-             (message "ERROR: DB Scheme no upgrade found"))))))
+  "Show and return the error of a query server result in PARAMS, or nil.
+The server's own message is shown as is; without one, the message names
+the kind of error and what to do about it."
+  (cl-destructuring-bind ((&key resultType message &allow-other-keys)) params
+    (unless (memql resultType '(0 nil))
+      (message "%s"
+               (or message
+                   (pcase resultType
+                     (1 "ERROR: the query server failed without saying why; its stderr may tell, see M-x codeql-query-servers")
+                     (2 "ERROR: the query didn't compile")
+                     (3 "ERROR: the evaluator ran out of memory; add e.g. --ram=8192 to `codeql-query-server-default-args' and restart the query server, or narrow the query")
+                     (4 "ERROR: the query was canceled")
+                     (5 "ERROR: the database's dbscheme doesn't match the QL libraries; upgrade the database or use matching library packs")
+                     (6 "ERROR: no upgrade of the database's dbscheme to the QL libraries' was found; use library packs that match the database")
+                     (_ (format "ERROR: the query server reported result type %s" resultType))))))))
 
 ;;; emacs-wide state tracking variables and functions
 
@@ -1394,6 +1374,40 @@ Only applies when `codeql-share-query-server' is non-nil."
 (defvar codeql--query-server-restarting nil
   "Non-nil while a query server is restarted, to keep its hidden buffer.")
 
+(defun codeql--query-server-stop (server)
+  "Shut down query SERVER on purpose, so its exit isn't reported as a crash."
+  (let ((proc (jsonrpc--process server)))
+    (process-put proc 'codeql-stopping t)
+    ;; the server doesn't exit by itself, which jsonrpc would warn about
+    (when (process-live-p proc)
+      (delete-process proc)))
+  (jsonrpc-shutdown server))
+
+(defun codeql--query-server-exit-message (server)
+  "Say why query SERVER exited, if nobody asked it to.
+The message tells how the process ended, the last line of its stderr,
+and how to go on."
+  (let* ((proc (jsonrpc--process server))
+         ;; the process writes to the buffer we gave `make-process', not
+         ;; to the one jsonrpc makes (and hides) under the same name
+         (stderr (seq-find (lambda (buffer)
+                             (and (buffer-live-p buffer) (> (buffer-size buffer) 0)))
+                           (list (get-buffer (format "*%s stderr*" (jsonrpc-name server)))
+                                 (and (fboundp 'jsonrpc-stderr-buffer)
+                                      (ignore-errors (jsonrpc-stderr-buffer server)))
+                                 (get-buffer (format " *%s stderr*" (jsonrpc-name server))))))
+         (last (and (buffer-live-p stderr)
+                    (with-current-buffer stderr
+                      (car (last (split-string (buffer-string) "\n" t "[ \t]+")))))))
+    (unless (process-get proc 'codeql-stopping)
+      (format "Query server %s %s%s; its database is cleared, and %s starts a new one"
+              (jsonrpc-name server)
+              (pcase (process-status proc)
+                ('signal (format "was killed by signal %d" (process-exit-status proc)))
+                (_ (format "exited unexpectedly with status %d" (process-exit-status proc))))
+              (if last (format " (stderr, in %s: %s)" (buffer-name stderr) last) "")
+              (substitute-command-keys "\\[codeql-query-server-start]")))))
+
 (defun codeql--query-server-on-shutdown (obj buffer-context)
   "Clear the server and database state of the buffers that used server OBJ."
   (remhash obj codeql--query-servers)
@@ -1413,7 +1427,8 @@ Only applies when `codeql-share-query-server' is non-nil."
         (when (and (buffer-live-p buffer)
                    (buffer-local-value 'codeql--query-server-holder buffer))
           (kill-buffer buffer))))
-    (message "Shut down query server and cleared active database.")))
+    (message "%s" (or (codeql--query-server-exit-message obj)
+                      "Shut down query server and cleared active database."))))
 
 (defvar-local codeql--query-server-holder nil
   "Non-nil in the hidden buffer that keeps a query server without QL buffers.")
@@ -1476,7 +1491,7 @@ When no other QL buffer uses the server, it is shut down if
         (setq codeql--query-server nil)
         (codeql--reset-database-state))
        ((or codeql-query-server-autoshutdown codeql--query-server-holder)
-        (jsonrpc-shutdown codeql--query-server))
+        (codeql--query-server-stop codeql--query-server))
        (t
         (codeql--query-server-detach))))))
 
@@ -11276,7 +11291,7 @@ Signal an error when there are none."
 (defun codeql-query-server-shutdown (server)
   "Shut down query SERVER, for all the QL buffers that use it."
   (interactive (list (codeql--read-query-server "Shut down query server: ")))
-  (jsonrpc-shutdown server))
+  (codeql--query-server-stop server))
 
 (defun codeql-query-server-shutdown-all ()
   "Shut down all running query servers."
@@ -11286,7 +11301,7 @@ Signal an error when there are none."
         (message "No query servers are running")
       (when (y-or-n-p (format "Shut down %d query server%s? "
                               (length servers) (if (cdr servers) "s" "")))
-        (mapc #'jsonrpc-shutdown servers)))))
+        (mapc #'codeql--query-server-stop servers)))))
 
 (defun codeql-query-server-restart (server)
   "Restart query SERVER with the options it was started with.
@@ -11299,7 +11314,7 @@ and get their active database registered again."
          (buffer (car buffers))
          (database (buffer-local-value 'codeql--active-database buffer)))
     (let ((codeql--query-server-restarting t))
-      (jsonrpc-shutdown server))
+      (codeql--query-server-stop server))
     (with-current-buffer buffer
       (let ((codeql-register-last-database (and (not database)
                                                 codeql-register-last-database)))
@@ -11644,7 +11659,7 @@ When another buffer of the same project already has a query server, and
   (cl-assert (eq major-mode 'ql-tree-sitter-mode) t)
   (if (not codeql--query-server)
       (message "No active query server found.")
-    (jsonrpc-shutdown codeql--query-server)))
+    (codeql--query-server-stop codeql--query-server)))
 
 (transient-define-prefix codeql-transient-query-server-init-start ()
   "Start a CodeQL query server."
