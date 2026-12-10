@@ -3985,7 +3985,7 @@ As strings of their rows, texts and faces."
   (with-temp-buffer
     (rename-buffer "notes.txt" t)
     (let ((codeql-command-binding "C-c C-q"))
-      (dolist (command '(codeql-view-ast codeql-view-cfg))
+      (dolist (command '(codeql-view-ast codeql-view-cfg codeql-view-local-flow))
         (should (string-match-p "notes.txt isn.t a file of the source archive.*C-c C-q f"
                                 (cadr (should-error (funcall command) :type 'user-error))))))))
 
@@ -4176,6 +4176,70 @@ As strings of their rows, texts and faces."
               (should (equal (codeql--dot-edges dot) '((0 1 "true") (0 2 "false") (1 2 nil))))
               (should (codeql--graph-match-nodes dot nodes))))
         (delete-directory dir t)))))
+
+;;; Probing queries for every language
+
+(defconst codeql-test--database-languages
+  '("actions" "cpp" "csharp" "go" "java" "javascript" "python" "ruby" "rust" "swift")
+  "The primary languages of CodeQL databases.")
+
+(ert-deftest codeql-test-local-flow-graph-for-every-language ()
+  "Every database language has a bundled localFlowGraph query in its own pack."
+  (dolist (language codeql-test--database-languages)
+    (let ((query (codeql--bundled-templated-query (intern (concat ":" language))
+                                                  "localFlowGraph"))
+          (qlpack (expand-file-name (format "%s/qlpack.yml" language)
+                                    codeql--bundled-queries-directory)))
+      (should query)
+      (with-temp-buffer
+        (insert-file-contents query)
+        (should (string-match-p "@kind graph" (buffer-string)))
+        (should (string-match-p "external string selectedSourceFile()" (buffer-string)))
+        (should (string-match-p "query predicate edges" (buffer-string))))
+      (with-temp-buffer
+        (insert-file-contents qlpack)
+        (should (string-match-p (format "codeql/%s-all:" language) (buffer-string)))))))
+
+(ert-deftest codeql-test-cfg-for-every-language ()
+  "Every database language has a printCfg query, in its library pack or bundled."
+  (let ((upstream '(("csharp" . "printCfg.ql") ("go" . "printCfg.ql")
+                    ("java" . "printCfg.ql")
+                    ("python" . "ide-contextual-queries/printCfg.ql")
+                    ("ruby" . "ide-contextual-queries/printCfg.ql")
+                    ("rust" . "ide-contextual-queries/PrintCfg.ql"))))
+    (dolist (language codeql-test--database-languages)
+      (let ((keyword (intern (concat ":" language))))
+        (if-let ((path (cdr (assoc language upstream))))
+            ;; found where its library pack has it
+            (should (member path (codeql--templated-query-paths keyword "printCfg")))
+          (should (codeql--bundled-templated-query keyword "printCfg")))))))
+
+(ert-deftest codeql-test-view-local-flow-runs-at-point ()
+  "The local flow viewer runs localFlowGraph at point and selects the node there."
+  (let ((query-buffer (generate-new-buffer " *q*"))
+        (codeql--cfg-position nil)
+        run)
+    (unwind-protect
+        (with-temp-buffer
+          (insert "function f(x) {\n  let y = x;\n}\n")
+          (setq buffer-file-name "/dbs/js-db/src/a.js")
+          (goto-char (point-min))
+          (forward-line 1)
+          (forward-char 6)
+          (setq-local codeql--org-query-buffer query-buffer)
+          (with-current-buffer query-buffer
+            (setq-local codeql--active-database-language "javascript"))
+          (cl-letf (((symbol-function 'codeql--lsp-abiding-column) (lambda () 6))
+                    ((symbol-function 'message) #'ignore)
+                    ((symbol-function 'codeql--run-templated-query)
+                     (lambda (&rest args) (setq run (cons (current-buffer) args)))))
+            (codeql-view-local-flow))
+          (setq buffer-file-name nil)
+          (should (eq (car run) query-buffer))
+          (should (equal (cdr run) (list :javascript "localFlowGraph" "/dbs/js-db/src/a.js"
+                                         (current-buffer) '(2 . 6))))
+          (should (equal codeql--cfg-position '("/dbs/js-db/src/a.js" 2 . 7))))
+      (kill-buffer query-buffer))))
 
 (provide 'emacs-codeql-test)
 ;;; emacs-codeql-test.el ends here

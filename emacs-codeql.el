@@ -436,12 +436,13 @@ memory, so both ask for confirmation first.  When nil, never ask."
   "The format that graph results are shown in.
 
 Results of queries with `@kind graph', e.g. those of
-`codeql-view-cfg', are shown in a `codeql-graph-mode' buffer.  As
-\"svg\" or \"png\" they are rendered to an image by graphviz `dot',
-where clicking a node visits its location.  As \"text\" they are drawn
-as a text diagram in the style of `undo-tree-visualize', which is also
-used when `dot' can't be found or the frame can't show images.  When
-this is nil, the dot file itself is shown.
+`codeql-view-cfg' and `codeql-view-local-flow', are shown in a
+`codeql-graph-mode' buffer.  As \"svg\" or \"png\" they are rendered
+to an image by graphviz `dot', where clicking a node visits its
+location.  As \"text\" they are drawn as a text diagram in the style of
+`undo-tree-visualize', which is also used when `dot' can't be found or
+the frame can't show images.  When this is nil, the dot file itself is
+shown.
 \\<codeql-graph-mode-map>\\[codeql-graph-cycle-format] in the graph buffer switches between these formats."
   :type '(choice (const :tag "SVG" "svg")
                  (const :tag "PNG" "png")
@@ -4259,10 +4260,12 @@ the locations that library packs of other languages or versions use."
   (expand-file-name "queries" (file-name-directory (or load-file-name buffer-file-name)))
   "The directory of the templated queries that come with emacs-codeql.
 
-These are for languages whose library packs lack them, e.g. the printCfg
-query of `codeql-view-cfg' for JavaScript.  They are in a pack per
-language, whose dependencies are resolved from the search paths and
-library path of the query buffer.")
+These are for languages whose library packs lack them: the printCfg
+query of `codeql-view-cfg' for C/C++, JavaScript, Swift and GitHub
+Actions, and the localFlowGraph query of `codeql-view-local-flow' for
+all languages.  They are in a pack per language, named after the
+language of the database, whose dependencies are resolved from the
+search paths and library path of the query buffer.")
 
 (defun codeql--bundled-templated-query (language query-name)
   "Return the path of the bundled templated QUERY-NAME of LANGUAGE, or nil.
@@ -6341,15 +6344,12 @@ innermost node at point selected in text diagrams."
 The innermost node of the graph there is selected when it is shown, see
 `codeql--graph-node-at-position'.")
 
-(defun codeql-view-cfg ()
-  "Display the control flow graph of the function at point.
+(defun codeql--view-graph-at-point (query-name what)
+  "Run the templated graph QUERY-NAME of the function at point.
 
-This works in database source archive files, like `codeql-view-ast',
-for languages whose library packs come with a printCfg query, like Rust,
-see `codeql--bqrs-edges-graph', and for JavaScript, see
-`codeql--bundled-queries-directory'.  The graph is shown
-as described for `codeql-graph-format'."
-  (interactive)
+WHAT names the graph in the message shown while it is computed.  The
+innermost node at point is selected when the graph is shown, see
+`codeql--cfg-position'."
   (if (buffer-live-p codeql--org-query-buffer)
       (let ((src-filename (buffer-file-name))
             (src-buffer (current-buffer))
@@ -6358,10 +6358,38 @@ as described for `codeql-graph-format'."
               (cons (file-local-name src-filename)
                     (cons (line-number-at-pos) (1+ (- (point) (line-beginning-position))))))
         (with-current-buffer codeql--org-query-buffer
-          (message "Cooking up CFG for %s, please hold." (file-name-nondirectory src-filename))
+          (message "Cooking up %s for %s, please hold." what (file-name-nondirectory src-filename))
           (let ((language (intern (format ":%s" codeql--active-database-language))))
-            (codeql--run-templated-query language "printCfg" src-filename src-buffer position))))
+            (codeql--run-templated-query language query-name src-filename src-buffer position))))
     (codeql--not-a-database-file)))
+
+(defun codeql-view-cfg ()
+  "Display the control flow graph of the function at point.
+
+This works in database source archive files, like `codeql-view-ast'.
+It runs the printCfg query of the library pack of the database
+language, like that of Rust, see `codeql--bqrs-edges-graph', or else
+the one that comes with emacs-codeql, for C/C++, JavaScript, Swift and
+GitHub Actions, see `codeql--bundled-queries-directory'.  The graph is
+shown as described for `codeql-graph-format'."
+  (interactive)
+  (codeql--view-graph-at-point "printCfg" "CFG"))
+
+(defun codeql-view-local-flow ()
+  "Display the local data flow graph of the function at point.
+
+This works in database source archive files, like `codeql-view-cfg'.
+Its nodes are the data-flow nodes of the innermost function at point
+that take part in a local step, and its edges the local flow steps of
+the database language's data-flow library, which carry values
+unchanged, and the local taint steps besides them, labelled \"taint\".
+That is what `DataFlow::localFlow' and `TaintTracking::localTaint' are
+made of, so it shows what CodeQL sees flow along within the function.
+It runs the localFlowGraph query that comes with emacs-codeql for the
+database language, see `codeql--bundled-queries-directory'.  The graph
+is shown as described for `codeql-graph-format'."
+  (interactive)
+  (codeql--view-graph-at-point "localFlowGraph" "local flow graph"))
 
 ;;; Graph viewer
 
@@ -11878,7 +11906,8 @@ When another buffer of the same project already has a query server, and
   "Visit FILENAME of the active database source archive.
 
 The file is associated with the current query buffer, so that e.g.
-`codeql-view-ast' and `codeql-view-cfg' work in it."
+`codeql-view-ast', `codeql-view-cfg' and `codeql-view-local-flow'
+work in it."
   (cl-assert (eq major-mode 'ql-tree-sitter-mode) t)
   (when-let ((query-buffer (current-buffer))
              (src-buffer (find-file filename)))

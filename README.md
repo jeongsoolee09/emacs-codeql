@@ -13,7 +13,7 @@ The motto above is also the direction of the package. Writing a query raises que
 - **What does my query turn into?** The [Query X-Ray](#query-x-ray) shows the DIL and RA of each definition beside the query, in step with point.
 - **Where does the time go?** The x-ray puts timings, rows and tuple counts on the code that made them. Hotspots, cold runs and a pinned baseline tell what an edit did.
 - **Why is this a result?** Alerts, related locations and path steps can be stepped through and opened in the source archive, and path graphs show where paths part and join.
-- **What does CodeQL see in the code?** [AST graphs](#graph-results-and-the-cfg-viewer) follow point in the source, and AST and CFG graphs show the source of the selected node.
+- **What does CodeQL see in the code?** [AST graphs](#graph-results-and-the-cfg-viewer) follow point in the source, AST and CFG graphs show the source of the selected node, and local flow graphs show which steps CodeQL takes, by value or by taint, through a function.
 - **What changed?** Saving marks the changed and new blocks of the x-ray, each run is compared with the last, and two runs' results can be compared.
 - **Why didn't that work?** A command says what is missing, like a query server or a database, rather than failing silently, and names the key that fixes it. A run without results names the query, or the quick-evaluated code, and the database; an x-ray jump that can't move says why (no run yet, a cached run, a failed compile); a source archive that can't be listed or extracted says what's missing; results whose query buffer was killed say how to reload them. It also warns before a result set gets too large to render.
 
@@ -48,7 +48,7 @@ New features, and features ported from elsewhere, should remove a guess and show
 - Browsing multi-repository variant analysis results of gh-mrva sessions
 - A `codeql-doctor` health report of the setup
 - AST Viewer with xref backend support
-- Rendering of graph results with graphviz, and a CFG viewer
+- Rendering of graph results with graphviz, and CFG and local flow viewers for every language
 
 ## Requirements
 
@@ -570,7 +570,9 @@ The text diagram is drawn like `undo-tree-visualize`, with the edges running dow
 
 The nodes are drawn with `codeql-graph-node-face` (bold) and the selected one, as `x`, with `codeql-graph-selected-face` (bold red), as is its label. As the selection moves, the source location of the selected node is shown in another window, without leaving the diagram, and highlighted with `codeql-follow-source-face`. Set `codeql-graph-follow-source` to nil to turn this off.
 
-`M-x RET codeql-view-cfg RET` shows the control flow graph of the function at point in a database source archive file, like the vscode extension's CFG viewer. It runs the printCfg query of the database language's library pack, which is available for e.g. C/C++, C#, Java, Python, Ruby, Rust and Swift. Some of them, like Rust's `PrintCfg.ql`, build on the shared `ViewCfgQuery` module, whose results have edges but no nodes, which `codeql bqrs interpret` can't make a graph of; their graph is drawn from the edges, with the locations of their ends. For JavaScript, which ships no printCfg query, `emacs-codeql` uses its own bundled query from the `queries` directory, so make sure your package recipe includes it (e.g. `:files (:defaults "bin" "queries")`). In text diagrams, the innermost node at point is selected when the graph is shown; graphs that don't know a position open on their first node with edges.
+`M-x RET codeql-view-cfg RET` shows the control flow graph of the function at point in a database source archive file, like the vscode extension's CFG viewer. It runs the printCfg query of the database language's library pack where there is one: C#, Go, Java, Python, Ruby and Rust. Some of them, like Rust's `PrintCfg.ql`, build on the shared `ViewCfgQuery` module, whose results have edges but no nodes, which `codeql bqrs interpret` can't make a graph of; their graph is drawn from the edges, with the locations of their ends. For C/C++, JavaScript, Swift and GitHub Actions, whose library packs ship no printCfg query, `emacs-codeql` uses its own bundled query from the `queries` directory, so make sure your package recipe includes it (e.g. `:files (:defaults "bin" "queries")`). In text diagrams, the innermost node at point is selected when the graph is shown; graphs that don't know a position open on their first node with edges. C/C++ edges are labelled `true`/`false` where a condition branches.
+
+`M-x RET codeql-view-local-flow RET` shows the local data flow graph of the function at point the same way, for every language (C/C++, C#, Go, Java, JavaScript, Python, Ruby, Rust, Swift and GitHub Actions). Its nodes are the data-flow nodes of the innermost function, method, closure, toplevel or workflow at point that take part in a local step, and its edges are the steps that `DataFlow::localFlow` and `TaintTracking::localTaint` are made of: unlabelled edges carry the value unchanged, and edges labelled `taint` are the taint steps besides them, like `t + "!"` from `t`. So instead of guessing why `localFlow` doesn't reach a node, you can see where the chain stops: SSA nodes, `[post]` update nodes and the implicit reads and borrows that each language adds are all there. It runs the bundled `localFlowGraph.ql` of the database language, from the `queries` directory.
 
 `M-x codeql-results-path-graph` in a results buffer shows the paths of the path-problem result at point as a graph, with its sources at the top and its sink at the bottom. Steps at the same location are a single node, so you can see where the paths of a result part ways and join again. With point on a step of a path, its node is selected.
 
