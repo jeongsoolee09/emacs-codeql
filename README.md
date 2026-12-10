@@ -49,6 +49,7 @@ New features, and features ported from elsewhere, should remove a guess and show
 - A `codeql-doctor` health report of the setup
 - AST Viewer with xref backend support
 - Rendering of graph results with graphviz, and a CFG viewer
+- The `codeql pack` commands, showing the dependency versions before and after, and pinning the dependencies to those released with a CLI version
 
 ## Requirements
 
@@ -578,6 +579,24 @@ The nodes are drawn with `codeql-graph-node-face` (bold) and the selected one, a
 
 There is AST xref support bound to `M->` in any database source file that also has an active AST viewer buffer open.
 
+### QL packs
+
+`codeql-pack` (`p` on the control panel, or `M-x codeql-pack` from any file of a pack) is a menu of the `codeql pack` commands for the pack of the current buffer. Its header shows the pack, the version of the CLI in use, and each dependency with the version its lock file has, or that it is not installed.
+
+| Key | |
+|-----|---|
+| `i` | `codeql-pack-install`: install the dependencies, as locked |
+| `u` | `codeql-pack-upgrade`: upgrade them to the latest versions the manifest allows |
+| `c` | `codeql-pack-ci`: install them from the lock file, failing when it is out of date |
+| `A` | `codeql-pack-align-to-cli`: pin them to the versions released with a CLI version |
+| `a` | `codeql-pack-add`: add packs, such as `codeql/rust-all@0.2.25` |
+| `d` | `codeql-pack-download`: download packs to the package cache |
+| `p` | `codeql-pack-publish`: publish the pack, after asking (`C-u` for a dry run) |
+
+Each command reports in a `*codeql-pack: NAME*` buffer: whether it ran and how long it took, then how the dependencies in the manifest and the versions in the lock file changed (`was → now`), then the CLI output. `r` (`g`) runs it again. When the dependencies changed, the open query buffers of the pack resolve their libraries again at their next run.
+
+`codeql-pack-align-to-cli` asks for a CLI version, by default the version of the CLI in use. For each `codeql/` dependency, it reads the version of the pack at the tag `codeql-cli/vVERSION` of [github/codeql](https://github.com/github/codeql), the source the packs of that release were published from (see `codeql-pack-source-url`). It then pins the dependency to that version in the manifest, keeping its formatting and comments, and upgrades the pack. The lock file then has the libraries, and so the dbschemes, of that CLI. The report names the dependencies it couldn't find, and warns when the CLI in use is another version.
+
 ### Query X-Ray
 
 `codeql-xray` (`x` in `codeql-command-map`) compiles the query with `codeql query compile --dump-dil --dump-ra` and shows beside it, like [Compiler Explorer](https://godbolt.org), the optimized DIL and RA of the predicates, classes and select clause of the query, without the ones of the libraries, in three columns: the query, its DIL and its RA. With `codeql-xray-layout` set to `single`, one column shows either dump, starting with `codeql-xray-kind`. Running `codeql-xray` again in the query buffer closes the x-ray.
@@ -623,6 +642,7 @@ The control panel, a `transient` bound to `codeql-transient-binding` (default `C
 | `u` | remove a stale database lock |
 | `P` | max paths of path problem results |
 | `D` | `codeql-doctor` |
+| `p` | `codeql-pack`, the pack commands |
 
 It doesn't run anything. Queries are run with the commands of `codeql-command-map`, bound to `codeql-command-binding` (default `C-c C-q`, set it to `nil` to bind the commands yourself):
 

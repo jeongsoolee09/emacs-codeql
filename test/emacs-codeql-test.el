@@ -4120,5 +4120,139 @@ As strings of their rows, texts and faces."
     (set-buffer-modified-p nil)
     (setq buffer-file-name nil)))
 
+;;; QL packs
+
+(defmacro codeql-test--with-pack (&rest body)
+  "Run BODY with `root', a QL pack, and a fake CLI that upgrades it."
+  (declare (indent 0))
+  `(let* ((root (file-name-as-directory
+                 (file-truename (make-temp-file "codeql-pack" t))))
+          (codeql-use-gh-codeql-extension-when-available nil)
+          (codeql-cli (expand-file-name "fake-codeql" root))
+          (codeql--cli-cache (make-hash-table :test #'equal))
+          (codeql--pack-cli-versions (make-hash-table :test #'equal)))
+     (unwind-protect
+         (progn
+           (with-temp-file (expand-file-name "qlpack.yml" root)
+             (insert "name: my/queries\nversion: 0.0.1\ndependencies:\n"
+                     "  # the library\n  codeql/javascript-all: \"*\"\n"
+                     "  codeql/no-such: ^1.0.0 # kept\n  my/lib: 1.0.0\n"
+                     "extractor: javascript\n"))
+           (with-temp-file (expand-file-name "codeql-pack.lock.yml" root)
+             (insert "---\nlockVersion: 1.0.0\ndependencies:\n"
+                     "  codeql/dataflow:\n    version: 2.1.19\n"
+                     "  codeql/javascript-all:\n    version: 3.0.2\n"
+                     "  codeql/yaml:\n    version: 1.0.63\ncompiled: false\n"))
+           (with-temp-file (expand-file-name "Q.ql" root) (insert "select 1\n"))
+           (with-temp-file codeql-cli
+             (insert "#!/bin/sh\n"
+                     "cd " (shell-quote-argument root) "\n"
+                     "printf '%s\\n' \"$@\" > args\n"
+                     "if [ \"$1\" = version ]; then echo 2.27.6; exit 0; fi\n"
+                     "printf -- '---\\nlockVersion: 1.0.0\\ndependencies:\\n"
+                     "  codeql/dataflow:\\n    version: 2.1.17\\n"
+                     "  codeql/javascript-all:\\n    version: 3.0.0\\n"
+                     "  codeql/yaml:\\n    version: 1.0.63\\ncompiled: false\\n'"
+                     " > codeql-pack.lock.yml\n"
+                     "echo 'Dependencies resolved. Installing packages...'\n"))
+           (set-file-modes codeql-cli #o755)
+           ,@body)
+       (dolist (buffer (buffer-list))
+         (when (or (string-prefix-p "*codeql-pack" (buffer-name buffer))
+                   (string-prefix-p root (or (buffer-file-name buffer) "")))
+           (with-current-buffer buffer (set-buffer-modified-p nil))
+           (kill-buffer buffer)))
+       (delete-directory root t))))
+
+(defun codeql-test--wait-pack (buffer)
+  "Wait for the pack command of the report BUFFER to finish."
+  (with-timeout (20 (error "The pack command did not finish"))
+    (while (plist-get (buffer-local-value 'codeql--pack-state buffer) :process)
+      (accept-process-output nil 0.05))))
+
+(ert-deftest codeql-test-pack-files ()
+  "The dependencies of a pack are read from its manifest and lock file."
+  (codeql-test--with-pack
+    (should (equal (codeql--pack-dependencies root)
+                   '(("codeql/javascript-all" . "*") ("codeql/no-such" . "^1.0.0")
+                     ("my/lib" . "1.0.0"))))
+    (should (equal (codeql--pack-locked root)
+                   '(("codeql/dataflow" . "2.1.19") ("codeql/javascript-all" . "3.0.2")
+                     ("codeql/yaml" . "1.0.63"))))
+    (should (equal (codeql--pack-name root) "my/queries"))
+    (should (equal (codeql--pack-source-paths "codeql/rust-all") '("rust/ql/lib")))
+    (should (equal (codeql--pack-source-paths "codeql/python-queries") '("python/ql/src")))
+    (should (equal (codeql--pack-source-paths "codeql/suite-helpers")
+                   '("shared/suite-helpers" "misc/suite-helpers")))
+    (should-not (codeql--pack-source-paths "my/lib"))
+    (should (equal (codeql--pack-changes '(("a" . "1") ("b" . "2")) '(("a" . "1") ("b" . "3") ("c" . "4")))
+                   '(("b" "2" "3") ("c" nil "4"))))))
+
+(ert-deftest codeql-test-pack-align-to-cli ()
+  "Aligning pins the codeql/ dependencies to those of a CLI release, and upgrades."
+  (codeql-test--with-pack
+    (let ((urls nil))
+      (cl-letf (((symbol-function 'codeql--pack-fetch)
+                 (lambda (url)
+                   (push url urls)
+                   (and (equal url "https://raw.githubusercontent.com/github/codeql/codeql-cli/v2.27.4/javascript/ql/lib/qlpack.yml")
+                        "name: codeql/javascript-all\nversion: 3.0.0\n"))))
+        (let* ((query (find-file-noselect (expand-file-name "Q.ql" root)))
+               (report (with-current-buffer query
+                         (setq major-mode 'ql-tree-sitter-mode
+                               codeql--library-path ["/old"]
+                               codeql--dbscheme "old.dbscheme")
+                         (codeql-pack-align-to-cli "v2.27.4"))))
+          (should (member "https://raw.githubusercontent.com/github/codeql/codeql-cli/v2.27.4/shared/no-such/qlpack.yml" urls))
+          (should (equal (with-temp-buffer
+                           (insert-file-contents (expand-file-name "qlpack.yml" root))
+                           (buffer-string))
+                         (concat "name: my/queries\nversion: 0.0.1\ndependencies:\n"
+                                 "  # the library\n  codeql/javascript-all: 3.0.0\n"
+                                 "  codeql/no-such: ^1.0.0 # kept\n  my/lib: 1.0.0\n"
+                                 "extractor: javascript\n")))
+          (codeql-test--wait-pack report)
+          (should (equal (with-temp-buffer
+                           (insert-file-contents (expand-file-name "args" root))
+                           (buffer-string))
+                         (format "pack\nupgrade\n%s\n" root)))
+          (with-current-buffer report
+            (let ((text (buffer-string)))
+              (should (string-match-p "done in" text))
+              (should (string-match-p "Pinned codeql/javascript-all to 3.0.0, as released with CLI 2.27.4" text))
+              (should (string-match-p "Left codeql/no-such as they were" text))
+              (should (string-match-p "The CLI in use is 2.27.6, not 2.27.4" text))
+              (should (string-match-p "Dependencies in qlpack.yml\n  codeql/javascript-all  \\* → 3.0.0\n  and 2 unchanged" text))
+              (should (string-match-p "codeql/dataflow        2.1.19 → 2.1.17\n  codeql/javascript-all  3.0.2 → 3.0.0\n  and 1 unchanged" text))
+              (should (string-match-p "The 1 open query buffer of the pack resolves its libraries again" text))
+              (should (string-match-p "Output\nDependencies resolved" text))))
+          (with-current-buffer query
+            (should-not codeql--library-path)
+            (should-not codeql--dbscheme)))))))
+
+(ert-deftest codeql-test-pack-says-why ()
+  "Pack commands say why they can't act."
+  (codeql-test--with-pack
+    (with-current-buffer (find-file-noselect (expand-file-name "Q.ql" root))
+      (should (string-match-p "Not a CLI version"
+                              (cadr (should-error (codeql-pack-align-to-cli "latest")
+                                                  :type 'user-error))))
+      (cl-letf (((symbol-function 'codeql--pack-fetch) #'ignore))
+        (should (string-match-p "Found no codeql/ pack of CLI 9.9.9"
+                                (cadr (should-error (codeql-pack-align-to-cli "9.9.9")
+                                                    :type 'user-error)))))
+      (let ((codeql-cli (expand-file-name "no-such-codeql" root)))
+        ;; a QL buffer keeps the CLI it was opened with
+        (with-current-buffer (find-file-noselect (expand-file-name "qlpack.yml" root))
+          (codeql-pack-install))
+        (with-current-buffer "*codeql-pack: my/queries*"
+          (should (string-match-p "failed with exit status -1" (buffer-string)))
+          (should (string-match-p "Could not run .*no-such-codeql" (buffer-string))))))
+    (let ((default-directory temporary-file-directory))
+      (with-temp-buffer
+        (should (string-match-p "is in no QL pack"
+                                (cadr (should-error (codeql-pack-install)
+                                                    :type 'user-error))))))))
+
 (provide 'emacs-codeql-test)
 ;;; emacs-codeql-test.el ends here

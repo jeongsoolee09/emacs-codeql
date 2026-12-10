@@ -11941,7 +11941,8 @@ database is missing."
      (lambda ()
        (format "--max-paths=%s"
                codeql--path-problem-max-paths)))
-    ("D" "doctor" codeql-doctor)]]
+    ("D" "doctor" codeql-doctor)
+    ("p" "pack..." codeql-pack)]]
   (interactive)
   (codeql--require-query-buffer)
   (transient-setup 'codeql-transient-query-server-interact))
@@ -11988,6 +11989,571 @@ That is, under `codeql-command-binding', or else M-x COMMAND."
     (if keys
         (concat codeql-command-binding " " (key-description keys))
       (format "M-x %s" command))))
+
+;;; QL packs
+
+;; The usual `codeql pack' commands for the pack of the current buffer, in
+;; a report showing the dependencies the lock file had before and has
+;; after, and the pinning of the dependencies to the versions released
+;; with a CLI version.
+
+(defcustom codeql-pack-source-url
+  "https://raw.githubusercontent.com/github/codeql/codeql-cli/v%s/%s/qlpack.yml"
+  "Where `codeql-pack-align-to-cli' reads the version of a `codeql/' pack.
+
+A format taking the CLI version, such as 2.27.4, and the directory of
+the pack in the github/codeql repository, such as javascript/ql/lib.
+The repository tags each CLI release as codeql-cli/vVERSION, and the
+packs published from it record that CLI version as their `cliVersion'."
+  :type 'string
+  :group 'emacs-codeql)
+
+(declare-function ansi-color-apply "ansi-color")
+
+(defvar-local codeql--pack-state nil
+  "The pack command shown in this `codeql-pack-mode' buffer, a plist.
+
+:root the pack directory, :name the pack, :args the arguments of the
+`codeql pack' command, :command the whole command, :dir its
+`default-directory', :process the running process, :output its output,
+:before the dependencies before, a plist of :lock and :manifest alists,
+:after the same once done, :notes lines telling what was done besides,
+:start the time it started and, once done, :exit and :elapsed.")
+
+(defun codeql--pack-manifest (root)
+  "Return the qlpack.yml or codeql-pack.yml file of the pack in ROOT, or nil."
+  (seq-find #'file-exists-p
+            (list (expand-file-name "qlpack.yml" root)
+                  (expand-file-name "codeql-pack.yml" root))))
+
+(defun codeql--pack-root ()
+  "Return the root directory of the QL pack of the current buffer.
+Signal a `user-error' saying why when there is none."
+  (let ((dir (if buffer-file-name
+                 (file-name-directory buffer-file-name)
+               default-directory)))
+    (or (codeql--find-project-root dir)
+        (user-error "%s is in no QL pack: no qlpack.yml or codeql-pack.yml above it"
+                    (abbreviate-file-name (or buffer-file-name dir))))))
+
+(defun codeql--pack-name (root)
+  "Return the name of the pack in ROOT, or its directory name."
+  (or (when-let ((manifest (codeql--pack-manifest root)))
+        (with-temp-buffer
+          (insert-file-contents manifest)
+          (and (re-search-forward "^name:[ \t]*[\"']?\\([^\"'\n#]+?\\)[\"']?[ \t]*$" nil t)
+               (match-string 1))))
+      (file-name-nondirectory (directory-file-name root))))
+
+(defun codeql--pack-dependency-entries ()
+  "Return the dependencies in the manifest of the current buffer.
+A list of (NAME VERSION BEG END), BEG and END bounding VERSION."
+  (save-excursion
+    (goto-char (point-min))
+    (let ((entries nil))
+      (when (re-search-forward "^dependencies:[ \t]*\\(#.*\\)?$" nil t)
+        (forward-line 1)
+        (while (and (not (eobp))
+                    (looking-at "[ \t]+\\|[ \t]*\\(#.*\\)?$"))
+          (when (looking-at
+                 "[ \t]+[\"']?\\([^:\"'#\n]+?\\)[\"']?[ \t]*:[ \t]*\\(\"[^\"\n]*\"\\|'[^'\n]*'\\|[^ \t#\n]+\\)")
+            (let ((name (match-string-no-properties 1))
+                  (version (match-string-no-properties 2))
+                  (beg (match-beginning 2))
+                  (end (match-end 2)))
+              (push (list name (string-trim version "[\"']" "[\"']") beg end)
+                    entries)))
+          (forward-line 1)))
+      (nreverse entries))))
+
+(defun codeql--pack-dependencies (root)
+  "Return the dependencies in the manifest of the pack in ROOT.
+An alist of their names and version ranges."
+  (when-let ((manifest (codeql--pack-manifest root)))
+    (with-temp-buffer
+      (insert-file-contents manifest)
+      (mapcar (lambda (entry) (cons (nth 0 entry) (nth 1 entry)))
+              (codeql--pack-dependency-entries)))))
+
+(defun codeql--pack-locked (root)
+  "Return the dependencies in the lock file of the pack in ROOT.
+An alist of their names and versions, nil without a lock file."
+  (let ((lock (expand-file-name "codeql-pack.lock.yml" root)))
+    (when (file-exists-p lock)
+      (with-temp-buffer
+        (insert-file-contents lock)
+        (goto-char (point-min))
+        (let ((locked nil))
+          (while (re-search-forward
+                  "^[ \t]+\\([^ \t\n:]+\\):[ \t]*\n[ \t]+version:[ \t]*[\"']?\\([^\"' \t\n]+\\)"
+                  nil t)
+            (push (cons (match-string 1) (match-string 2)) locked))
+          (nreverse locked))))))
+
+(defun codeql--pack-snapshot (root)
+  "Return the dependencies of the pack in ROOT, to compare with later."
+  (list :manifest (codeql--pack-dependencies root)
+        :lock (codeql--pack-locked root)))
+
+(defvar codeql--pack-cli-versions (make-hash-table :test #'equal)
+  "The versions of the CLI commands, by host and command.")
+
+(defun codeql--pack-cli ()
+  "Return the CLI command of the current buffer."
+  (or (and (derived-mode-p 'ql-tree-sitter-mode) codeql--cli-buffer-local)
+      (codeql--cli-for-host)))
+
+(defun codeql--pack-cli-version ()
+  "Return the version of the CLI of the current buffer, such as 2.27.4, or nil."
+  (let* ((cli (codeql--pack-cli))
+         (key (cons (file-remote-p default-directory) cli)))
+    (or (gethash key codeql--pack-cli-versions)
+        (when-let ((version
+                    (with-temp-buffer
+                      (and (eql 0 (ignore-errors
+                                    (apply #'process-file (car cli) nil t nil
+                                           (append (cdr cli)
+                                                   (list "version" "--format=terse")))))
+                           (progn (goto-char (point-min))
+                                  (re-search-forward "[0-9]+\\.[0-9]+\\.[0-9]+" nil t))
+                           (match-string 0)))))
+          (puthash key version codeql--pack-cli-versions)))))
+
+(defun codeql--pack-source-paths (name)
+  "Return the directories of the github/codeql repository the pack NAME may be in."
+  (when (string-match "\\`codeql/\\(.+\\)\\'" name)
+    (let ((pack (match-string 1 name)))
+      (cond ((string-match "\\`\\(.+\\)-all\\'" pack)
+             (list (format "%s/ql/lib" (match-string 1 pack))))
+            ((string-match "\\`\\(.+\\)-queries\\'" pack)
+             (list (format "%s/ql/src" (match-string 1 pack))))
+            ((string-match "\\`\\(.+\\)-examples\\'" pack)
+             (list (format "%s/ql/examples" (match-string 1 pack))))
+            (t (list (format "shared/%s" pack) (format "misc/%s" pack)))))))
+
+(defun codeql--pack-fetch (url)
+  "Return the body of URL, or nil when it can't be fetched."
+  (let ((buffer (ignore-errors (url-retrieve-synchronously url t t 20))))
+    (when buffer
+      (unwind-protect
+          (with-current-buffer buffer
+            (goto-char (point-min))
+            (when (and (looking-at "HTTP/[0-9.]+ 200")
+                       (re-search-forward "\r?\n\r?\n" nil t))
+              (buffer-substring-no-properties (point) (point-max))))
+        (kill-buffer buffer)))))
+
+(defun codeql--pack-released-version (name cli-version)
+  "Return the version of the pack NAME released with CLI-VERSION, or nil."
+  (seq-some (lambda (path)
+              (when-let ((manifest (codeql--pack-fetch
+                                    (format codeql-pack-source-url cli-version path))))
+                (and (string-match (format "^name:[ \t]*%s[ \t]*$" (regexp-quote name))
+                                   manifest)
+                     (string-match "^version:[ \t]*\\([^ \t\n#]+\\)" manifest)
+                     (match-string 1 manifest))))
+            (codeql--pack-source-paths name)))
+
+(defun codeql--pack-changes (before after)
+  "Return the changes from the alist BEFORE to AFTER, as (NAME WAS NOW).
+WAS is nil for an added entry, NOW for a removed one."
+  (let ((changes nil))
+    (dolist (entry after)
+      (let ((was (cdr (assoc (car entry) before))))
+        (unless (equal was (cdr entry))
+          (push (list (car entry) was (cdr entry)) changes))))
+    (dolist (entry before)
+      (unless (assoc (car entry) after)
+        (push (list (car entry) (cdr entry) nil) changes)))
+    (sort changes (lambda (a b) (string< (car a) (car b))))))
+
+(defun codeql--pack-insert-changes (title before after)
+  "Insert the changes from the alist BEFORE to AFTER under TITLE."
+  (let* ((changes (codeql--pack-changes before after))
+         (unchanged (- (length after)
+                       (seq-count (lambda (c) (nth 2 c)) changes)))
+         (width (apply #'max 0 (mapcar (lambda (c) (length (car c))) changes))))
+    (insert (propertize title 'face 'bold) "\n")
+    (if (null changes)
+        (insert (propertize (format "  unchanged (%d)\n" (length after)) 'face 'shadow))
+      (dolist (change changes)
+        (pcase-let ((`(,name ,was ,now) change))
+          (insert (format (format "  %%-%ds  " width) name)
+                  (cond ((null was)
+                         (concat (propertize "added " 'face 'success) now))
+                        ((null now)
+                         (concat (propertize "removed " 'face 'error) "(was " was ")"))
+                        (t (concat (propertize was 'face 'shadow) " → "
+                                   (propertize now 'face 'bold))))
+                  "\n")))
+      (when (> unchanged 0)
+        (insert (propertize (format "  and %d unchanged\n" unchanged) 'face 'shadow))))))
+
+(defvar codeql-pack-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "r") #'codeql-pack-rerun)
+    (define-key map (kbd "C-c C-k") #'codeql-pack-stop)
+    map)
+  "Keymap for `codeql-pack-mode'.")
+
+(with-eval-after-load 'evil
+  (evil-define-key* '(normal motion) codeql-pack-mode-map
+                    "r" #'codeql-pack-rerun
+                    "q" #'quit-window))
+
+(define-derived-mode codeql-pack-mode special-mode "CodeQL-Pack"
+  "Major mode for the report of a `codeql pack' command, see `codeql-pack'.
+
+\\{codeql-pack-mode-map}"
+  (setq-local revert-buffer-function (lambda (&rest _) (codeql-pack-rerun)))
+  (add-hook 'kill-buffer-hook #'codeql--pack-kill-process nil t))
+
+(defun codeql--pack-kill-process ()
+  "Stop the pack command of this report, if it is running."
+  (when-let ((process (plist-get codeql--pack-state :process)))
+    (when (process-live-p process)
+      (process-put process 'codeql-stopped t)
+      (delete-process process))))
+
+(defun codeql--pack-set (key value)
+  "Set KEY of `codeql--pack-state' to VALUE."
+  (setq codeql--pack-state (plist-put codeql--pack-state key value)))
+
+(defun codeql--pack-render ()
+  "Render the pack command of this report."
+  (let* ((inhibit-read-only t)
+         (state codeql--pack-state)
+         (before (plist-get state :before))
+         (after (or (plist-get state :after) before))
+         (done (plist-member state :exit))
+         (exit (plist-get state :exit))
+         (point (point)))
+    (erase-buffer)
+    (insert (propertize (string-join (cons "codeql pack" (plist-get state :args)) " ")
+                        'face 'bold)
+            "  in " (plist-get state :name)
+            " (" (abbreviate-file-name (plist-get state :root)) ")\n"
+            (cond ((not done)
+                   (format "running, %.0f s" (- (float-time) (plist-get state :start))))
+                  ((eql exit 0)
+                   (propertize (format "done in %.1f s" (plist-get state :elapsed))
+                               'face 'success))
+                  (t (propertize (format "failed with exit status %s after %.1f s"
+                                         exit (plist-get state :elapsed))
+                                 'face 'error)))
+            "\n\n")
+    (dolist (note (plist-get state :notes))
+      (insert note "\n"))
+    (when (plist-get state :notes)
+      (insert "\n"))
+    (when done
+      (codeql--pack-insert-changes
+       (format "Dependencies in %s"
+               (file-name-nondirectory
+                (or (codeql--pack-manifest (plist-get state :root)) "qlpack.yml")))
+       (plist-get before :manifest) (plist-get after :manifest))
+      (codeql--pack-insert-changes "Locked versions in codeql-pack.lock.yml"
+                                   (plist-get before :lock) (plist-get after :lock))
+      (insert "\n"))
+    (insert (propertize "Output" 'face 'bold) "\n"
+            (ansi-color-apply (or (plist-get state :output) "")))
+    (goto-char (min point (point-max)))))
+
+(defun codeql--pack-reset-library-paths (root)
+  "Forget the library paths of the QL buffers of the pack in ROOT.
+Return how many buffers there were."
+  (let ((count 0))
+    (dolist (buffer (codeql--ql-buffers))
+      (with-current-buffer buffer
+        (when (and buffer-file-name
+                   (equal (codeql--find-project-root
+                           (file-name-directory buffer-file-name))
+                          root))
+          (setq codeql--library-path nil
+                codeql--dbscheme nil)
+          (cl-incf count))))
+    count))
+
+(defun codeql--pack-finish (buffer process)
+  "Finish the pack command PROCESS of the report BUFFER."
+  (when (and (buffer-live-p buffer)
+             (not (process-get process 'codeql-stopped)))
+    (with-current-buffer buffer
+      (when (eq process (plist-get codeql--pack-state :process))
+        (let* ((root (plist-get codeql--pack-state :root))
+               (exit (process-exit-status process)))
+          (codeql--pack-set :process nil)
+          (codeql--pack-set :exit exit)
+          (codeql--pack-set :elapsed (- (float-time) (plist-get codeql--pack-state :start)))
+          (codeql--pack-set :after (codeql--pack-snapshot root))
+          (when (and (eql exit 0)
+                     (not (equal (plist-get codeql--pack-state :before)
+                                 (plist-get codeql--pack-state :after))))
+            (let ((count (codeql--pack-reset-library-paths root)))
+              (when (> count 0)
+                (codeql--pack-set
+                 :notes
+                 (append (plist-get codeql--pack-state :notes)
+                         (list (format "The %d open query buffer%s of the pack resolve%s %s libraries again at the next run."
+                                       count (if (= count 1) "" "s")
+                                       (if (= count 1) "s" "")
+                                       (if (= count 1) "its" "their"))))))))
+          (codeql--pack-render)
+          (message "codeql pack %s %s (%s)"
+                   (car (plist-get codeql--pack-state :args))
+                   (if (eql exit 0) "done" (format "failed with exit status %s" exit))
+                   (buffer-name)))))))
+
+(defun codeql--pack-start (&optional before)
+  "Start the pack command of this report, as `codeql--pack-state' describes.
+BEFORE is the snapshot of the dependencies to compare with, if not now."
+  (codeql--pack-kill-process)
+  (let* ((buffer (current-buffer))
+         (state codeql--pack-state)
+         (default-directory (plist-get state :dir)))
+    (dolist (key '(:exit :elapsed :after))
+      (cl-remf codeql--pack-state key))
+    (codeql--pack-set :output "")
+    (codeql--pack-set :before (or before (codeql--pack-snapshot (plist-get state :root))))
+    (codeql--pack-set :start (float-time))
+    (condition-case err
+        (codeql--pack-set
+         :process
+         (make-process
+          :name "codeql pack"
+          :buffer nil
+          :command (plist-get state :command)
+          :connection-type 'pipe
+          :noquery t
+          :file-handler t
+          :filter (lambda (_process output)
+                    (when (buffer-live-p buffer)
+                      (with-current-buffer buffer
+                        (codeql--pack-set :output
+                                          (concat (plist-get codeql--pack-state :output)
+                                                  output))
+                        (codeql--pack-render))))
+          :sentinel (lambda (process _event)
+                      (unless (process-live-p process)
+                        (codeql--pack-finish buffer process)))))
+      (error
+       (codeql--pack-set :exit -1)
+       (codeql--pack-set :elapsed 0)
+       (codeql--pack-set :after (plist-get codeql--pack-state :before))
+       (codeql--pack-set :output
+                         (format "Could not run %s: %s\nSet `codeql-cli' to the CodeQL CLI.\n"
+                                 (car (plist-get state :command))
+                                 (error-message-string err)))))
+    (codeql--pack-render)))
+
+(defun codeql--pack-run (args &optional notes root before)
+  "Run `codeql pack ARGS' for the pack of the current buffer, in a report.
+NOTES are lines telling what was done before, ROOT the pack directory
+if not that of the current buffer, BEFORE the snapshot of its
+dependencies before that.  Return the report buffer."
+  (let* ((root (or root (codeql--pack-root)))
+         (name (codeql--pack-name root))
+         (command (append (codeql--pack-cli) (list "pack") args))
+         (dir default-directory)
+         (buffer (get-buffer-create (format "*codeql-pack: %s*" name))))
+    (with-current-buffer buffer
+      (unless (derived-mode-p 'codeql-pack-mode)
+        (codeql-pack-mode))
+      (setq default-directory dir)
+      (setq codeql--pack-state
+            (list :root root :name name :args args :command command :dir dir
+                  :notes notes))
+      (codeql--pack-start before))
+    (display-buffer buffer '(nil (inhibit-same-window . t)))
+    (message "Running codeql pack %s for %s... (%s)" (car args) name (buffer-name buffer))
+    buffer))
+
+(defun codeql-pack-rerun ()
+  "Run the pack command of this report again."
+  (interactive)
+  (unless (and (derived-mode-p 'codeql-pack-mode) codeql--pack-state)
+    (user-error "Not in the report of a pack command: M-x codeql-pack runs one"))
+  (codeql--pack-set :notes nil)
+  (codeql--pack-start))
+
+(defun codeql-pack-stop ()
+  "Stop the pack command of this report."
+  (interactive)
+  (unless (plist-get codeql--pack-state :process)
+    (user-error "The pack command is not running: r runs it again"))
+  (codeql--pack-kill-process)
+  (codeql--pack-set :process nil)
+  (codeql--pack-set :exit -1)
+  (codeql--pack-set :elapsed (- (float-time) (plist-get codeql--pack-state :start)))
+  (codeql--pack-set :after (codeql--pack-snapshot (plist-get codeql--pack-state :root)))
+  (codeql--pack-render)
+  (message "Stopped the pack command"))
+
+(defun codeql--pack-local-root ()
+  "Return the pack root of the current buffer, as the CLI names it."
+  (file-local-name (codeql--pack-root)))
+
+(defun codeql-pack-install ()
+  "Install the dependencies of the pack of the current buffer.
+That is, the versions of its lock file, if any satisfy its manifest."
+  (interactive)
+  (codeql--pack-run (list "install" (codeql--pack-local-root))))
+
+(defun codeql-pack-upgrade ()
+  "Upgrade the dependencies of the pack of the current buffer.
+That is, to the latest versions its manifest allows, ignoring its lock file."
+  (interactive)
+  (codeql--pack-run (list "upgrade" (codeql--pack-local-root))))
+
+(defun codeql-pack-ci ()
+  "Install the dependencies of the pack of the current buffer from its lock file.
+It fails when the lock file is not up to date with the manifest."
+  (interactive)
+  (codeql--pack-run (list "ci" (codeql--pack-local-root))))
+
+(defun codeql-pack-add (specs)
+  "Add the packs SPECS, such as codeql/rust-all@0.2.25, as dependencies.
+They are installed.  The CLI rewrites the manifest, dropping its comments."
+  (interactive
+   (list (split-string
+          (read-string "Add packs (scope/name[@range], separated by spaces): ")
+          nil t)))
+  (unless specs
+    (user-error "No pack to add: give scope/name[@range], such as codeql/rust-all"))
+  (codeql--pack-run (append (list "add" (concat "--dir=" (codeql--pack-local-root)) "--")
+                            specs)))
+
+(defun codeql-pack-download (specs)
+  "Download the packs SPECS, such as codeql/rust-queries@1.0.0.
+They go to the package cache."
+  (interactive
+   (list (split-string
+          (read-string "Download packs (scope/name[@range], separated by spaces): ")
+          nil t)))
+  (unless specs
+    (user-error "No pack to download: give scope/name[@range], such as codeql/rust-queries"))
+  (codeql--pack-run (append (list "download" "--") specs)))
+
+(defun codeql-pack-publish (&optional dry-run)
+  "Publish the pack of the current buffer to its registry, after asking.
+With prefix DRY-RUN, only print what would be published."
+  (interactive "P")
+  (let* ((root (codeql--pack-root))
+         (name (codeql--pack-name root)))
+    (when (or dry-run
+              (not (called-interactively-p 'any))
+              (yes-or-no-p (format "Publish %s to the registry? " name)))
+      (codeql--pack-run (append (list "publish")
+                                (and dry-run (list "--dry-run"))
+                                (list "--" (file-local-name root)))))))
+
+(defun codeql--pack-pin (manifest versions)
+  "Set the versions of the dependencies in MANIFEST to VERSIONS, an alist.
+Edit a buffer visiting MANIFEST and save it, or else the file."
+  (let ((edit (lambda ()
+                (dolist (entry (reverse (codeql--pack-dependency-entries)))
+                  (when-let ((version (cdr (assoc (car entry) versions))))
+                    (save-excursion
+                      (goto-char (nth 2 entry))
+                      (delete-region (nth 2 entry) (nth 3 entry))
+                      (insert version)))))))
+    (if-let ((buffer (find-buffer-visiting manifest)))
+        (with-current-buffer buffer
+          (funcall edit)
+          (save-buffer))
+      (with-temp-buffer
+        (insert-file-contents manifest)
+        (funcall edit)
+        (write-region nil nil manifest nil 0)))))
+
+(defun codeql-pack-align-to-cli (version)
+  "Pin the `codeql/' dependencies of the pack to those of CLI VERSION.
+
+The versions are those of the packs in github/codeql at the tag of the
+release, see `codeql-pack-source-url'.  The manifest is edited to pin
+each dependency to its version, and the pack upgraded to them, so the
+lock file has the libraries, and the dbschemes, of that CLI.
+Interactively, VERSION defaults to the version of the CLI in use."
+  (interactive
+   (let ((current (codeql--pack-cli-version)))
+     (list (read-string (format-prompt "Align the dependencies to CLI version" current)
+                        nil nil current))))
+  (let* ((version (string-remove-prefix "v" (string-trim (or version ""))))
+         (root (codeql--pack-root))
+         (manifest (codeql--pack-manifest root))
+         (dependencies (seq-filter (lambda (d) (string-prefix-p "codeql/" (car d)))
+                                   (codeql--pack-dependencies root)))
+         (before (codeql--pack-snapshot root))
+         (versions nil)
+         (unknown nil))
+    (unless (string-match-p "\\`[0-9]+\\.[0-9]+\\.[0-9]+\\'" version)
+      (user-error "Not a CLI version: %S; give one such as 2.27.4" version))
+    (unless dependencies
+      (user-error "%s has no codeql/ dependencies to align, in %s"
+                  (codeql--pack-name root) (abbreviate-file-name manifest)))
+    (message "Looking up the packs of CLI %s..." version)
+    (dolist (dependency dependencies)
+      (if-let ((released (codeql--pack-released-version (car dependency) version)))
+          (push (cons (car dependency) released) versions)
+        (push (car dependency) unknown)))
+    (setq versions (nreverse versions))
+    (unless versions
+      (user-error "Found no codeql/ pack of CLI %s: is there a release v%s, and can %s be read?"
+                  version version
+                  (format codeql-pack-source-url version "...")))
+    (codeql--pack-pin manifest versions)
+    (codeql--pack-run
+     (list "upgrade" (file-local-name root))
+     (append
+      (list (format "Pinned %s, as released with CLI %s (github/codeql at codeql-cli/v%s)."
+                    (mapconcat (lambda (v) (format "%s to %s" (car v) (cdr v)))
+                               versions ", ")
+                    version version))
+      (and unknown
+           (list (propertize
+                  (format "Left %s as they were: not found in github/codeql at CLI %s."
+                          (string-join (nreverse unknown) ", ") version)
+                  'face 'warning)))
+      (let ((cli (codeql--pack-cli-version)))
+        (and cli (not (equal cli version))
+             (list (propertize
+                    (format "The CLI in use is %s, not %s: its extractors and dbschemes may not match these libraries."
+                            cli version)
+                    'face 'warning)))))
+     root before)))
+
+(transient-define-prefix codeql-pack ()
+  "The `codeql pack' commands for the pack of the current buffer."
+  [:description
+   (lambda ()
+     (let* ((root (codeql--pack-root))
+            (locked (codeql--pack-locked root)))
+       (string-join
+        (cons (format "%s in %s, CLI %s"
+                      (propertize (codeql--pack-name root) 'face 'bold)
+                      (abbreviate-file-name root)
+                      (or (codeql--pack-cli-version) "unknown"))
+              (or (mapcar (lambda (d)
+                            (format "  %s %s%s" (car d) (cdr d)
+                                    (if-let ((v (cdr (assoc (car d) locked))))
+                                        (propertize (format " (locked %s)" v) 'face 'shadow)
+                                      (propertize " (not installed)" 'face 'warning))))
+                          (codeql--pack-dependencies root))
+                  (list (propertize "  no dependencies" 'face 'shadow))))
+        "\n")))
+   :class transient-columns
+   ["Dependencies"
+    ("i" "install" codeql-pack-install)
+    ("u" "upgrade" codeql-pack-upgrade)
+    ("c" "clean install (ci)" codeql-pack-ci)
+    ("A" "align to a CLI version" codeql-pack-align-to-cli)]
+   ["Packs"
+    ("a" "add" codeql-pack-add)
+    ("d" "download" codeql-pack-download)
+    ("p" "publish" codeql-pack-publish)]]
+  (interactive)
+  (codeql--pack-root)
+  (transient-setup 'codeql-pack))
 
 ;;; Query x-ray
 
