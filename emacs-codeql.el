@@ -1445,13 +1445,17 @@ then reported by `codeql--query-server-watchdog'."
       (when-let ((stall (codeql--query-server-stall-message info)))
         (message "%s" stall)))))
 
+(defvar-local codeql--query-server-stderr-trim-timer nil
+  "The timer that trims this query server stderr buffer, when one is due.")
+
 (defun codeql--query-server-stderr-changed (server beg end)
   "Note the evictions to disk that query SERVER logged between BEG and END.
 An error it logged there while evaluating, like a data extension that
 doesn't fit its extensible predicate, may keep the evaluation from ever
 finishing: say it now, and in the stall message, see
-`codeql--query-server-stall-message'.  Then trim the stderr buffer to
-`codeql-query-server-stderr-max-size'."
+`codeql--query-server-stall-message'.  Then have the stderr buffer
+trimmed to `codeql-query-server-stderr-max-size', once the change is
+over."
   (when-let ((info (gethash server codeql--query-servers)))
     (save-excursion
       (goto-char beg)
@@ -1476,14 +1480,27 @@ finishing: say it now, and in the stall message, see
                            (format "The query server reported an error while evaluating, so the run may never finish: %s; \\[codeql-query-server-cancel-query] cancels"
                                    error))))))))
   (when (and codeql-query-server-stderr-max-size
-             (> (buffer-size) codeql-query-server-stderr-max-size))
-    (let ((inhibit-read-only t)
-          (inhibit-modification-hooks t))
-      (save-excursion
-        ;; keep the newest half, so that not every line trims again
-        (goto-char (- (point-max) (/ codeql-query-server-stderr-max-size 2)))
-        (forward-line 1)
-        (delete-region (point-min) (point))))))
+             (> (buffer-size) codeql-query-server-stderr-max-size)
+             (not codeql--query-server-stderr-trim-timer))
+    ;; not now: the other functions of `after-change-functions', like
+    ;; jit-lock's, still get the positions of this change
+    (setq codeql--query-server-stderr-trim-timer
+          (run-at-time 0 nil #'codeql--query-server-trim-stderr (current-buffer)))))
+
+(defun codeql--query-server-trim-stderr (buffer)
+  "Trim the query server stderr BUFFER to `codeql-query-server-stderr-max-size'."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (setq codeql--query-server-stderr-trim-timer nil)
+      (when (and codeql-query-server-stderr-max-size
+                 (> (buffer-size) codeql-query-server-stderr-max-size))
+        (let ((inhibit-read-only t)
+              (inhibit-modification-hooks t))
+          (save-excursion
+            ;; keep the newest half, so that not every line trims again
+            (goto-char (- (point-max) (/ codeql-query-server-stderr-max-size 2)))
+            (forward-line 1)
+            (delete-region (point-min) (point))))))))
 
 (defun codeql--query-server-watch-stderr (server buffer)
   "Watch the stderr BUFFER of query SERVER.

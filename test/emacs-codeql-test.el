@@ -4265,15 +4265,26 @@ Messages are pushed onto SHOWN; the RAM options are those of
         (should (string-match-p "nothing in its stderr says it is short of memory" (car shown)))))))
 
 (ert-deftest codeql-test-query-server-stderr-is-bounded ()
-  "The stderr buffer of a query server keeps its newest lines only."
+  "The stderr buffer of a query server keeps its newest lines only.
+It is trimmed after a change, not while the other functions of
+`after-change-functions' still get its positions."
   (let ((shown nil)
         (codeql-query-server-stderr-max-size 1000))
     (codeql-test--with-started-server shown
       (with-current-buffer (codeql-test--server-stderr)
-        (let ((inhibit-read-only t))
+        (let ((inhibit-read-only t)
+              (stale nil))
+          ;; like jit-lock's, after the stderr watcher
+          (add-hook 'after-change-functions
+                    (lambda (_beg end _length)
+                      (when (> end (point-max)) (setq stale t)))
+                    t t)
           (dotimes (i 200)
             (goto-char (point-max))
-            (insert (format "line %03d of the log\n" i))))
+            (insert (format "line %03d of the log\n" i))
+            (accept-process-output nil 0.001))
+          (should-not stale))
+        (accept-process-output nil 0.01)
         (should (<= (buffer-size) 1000))
         (should (string-suffix-p "line 199 of the log\n" (buffer-string)))
         (should (string-prefix-p "line " (buffer-string)))))))
