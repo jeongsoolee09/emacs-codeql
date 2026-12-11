@@ -1381,6 +1381,9 @@ then reported by `codeql--query-server-watchdog'."
   (when-let ((info (gethash server codeql--query-servers)))
     (unless (equal step (car (plist-get info :progress)))
       (codeql--query-server-info-put server :progress-at (float-time)))
+    (unless (plist-get info :progress)
+      ;; a new evaluation: the errors of earlier ones are theirs
+      (codeql--query-server-info-put server :error nil))
     (codeql--query-server-info-put
      server :progress (list step max-step
                             (if (and (stringp what) (not (string-empty-p what)))
@@ -1419,14 +1422,20 @@ then reported by `codeql--query-server-watchdog'."
          (format "Still evaluating step %s/%s%s, for %s" step max-step
                  (if what (format " (%s)" what) "")
                  (codeql--duration since))
-         (if (> evictions 0)
+         (cond
+          ((plist-get info :error)
+           (substitute-command-keys
+            (format "; its stderr reported an error, so it may never finish: %s; \\[codeql-query-server-cancel-query] cancels"
+                    (plist-get info :error))))
+          ((> evictions 0)
              (format "; the evaluator evicted to disk %d time%s in the last minute, short of memory%s: set `codeql-query-server-ram' higher and restart the server, or narrow the query"
                      evictions (if (= evictions 1) "" "s")
                      (if-let ((ram (plist-get info :ram)))
                          (format " (it has %s)" ram)
-                       ""))
+                       "")))
+          (t
            (substitute-command-keys
-            "; nothing in its stderr says it is short of memory, \\[codeql-query-server-cancel-query] cancels")))))))
+            "; nothing in its stderr says it is short of memory, \\[codeql-query-server-cancel-query] cancels"))))))))
 
 (defun codeql--query-server-watchdog (server)
   "Say what query SERVER is stuck on, or stop watching it once it's done."
@@ -1438,7 +1447,11 @@ then reported by `codeql--query-server-watchdog'."
 
 (defun codeql--query-server-stderr-changed (server beg end)
   "Note the evictions to disk that query SERVER logged between BEG and END.
-Then trim the stderr buffer to `codeql-query-server-stderr-max-size'."
+An error it logged there while evaluating, like a data extension that
+doesn't fit its extensible predicate, may keep the evaluation from ever
+finishing: say it now, and in the stall message, see
+`codeql--query-server-stall-message'.  Then trim the stderr buffer to
+`codeql-query-server-stderr-max-size'."
   (when-let ((info (gethash server codeql--query-servers)))
     (save-excursion
       (goto-char beg)
@@ -1451,7 +1464,17 @@ Then trim the stderr buffer to `codeql-query-server-stderr-max-size'."
           (codeql--query-server-info-put
            server :evictions
            (append evictions
-                   (seq-filter (lambda (time) (> time since)) (plist-get info :evictions))))))))
+                   (seq-filter (lambda (time) (> time since)) (plist-get info :evictions)))))
+        (goto-char beg)
+        (forward-line 0)
+        (when (and (plist-get info :progress)
+                   (not (plist-get info :error))
+                   (re-search-forward "UserError: \\(.+\\)$" end t))
+          (let ((error (string-trim (match-string 1))))
+            (codeql--query-server-info-put server :error error)
+            (message "%s" (substitute-command-keys
+                           (format "The query server reported an error while evaluating, so the run may never finish: %s; \\[codeql-query-server-cancel-query] cancels"
+                                   error))))))))
   (when (and codeql-query-server-stderr-max-size
              (> (buffer-size) codeql-query-server-stderr-max-size))
     (let ((inhibit-read-only t)

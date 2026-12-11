@@ -4226,6 +4226,44 @@ Messages are pushed onto SHOWN; the RAM options are those of
         (codeql--query-server-jsonrpc-unregister-request)
         (should-not (funcall watchdog))))))
 
+(ert-deftest codeql-test-query-server-error-while-evaluating-says-so ()
+  "An error in the stderr of an evaluation is said at once, and when it stalls."
+  (let ((shown nil)
+        (codeql-query-server-stall-seconds 30)
+        (now (float-time)))
+    (codeql-test--with-started-server shown
+      (let* ((server codeql--query-server)
+             (progress (lambda (step)
+                         (codeql--query-server-handle-notification
+                          server 'ql/progressUpdated
+                          (list :step step :maxStep 1000 :message "(waiting)"))))
+             (stderr (lambda (text)
+                       (with-current-buffer (codeql-test--server-stderr)
+                         (goto-char (point-max))
+                         (let ((inhibit-read-only t)) (insert text))))))
+        ;; not evaluating: not this run's error
+        (funcall stderr "Caused by: com.semmle.util.exception.UserError: an old one\n")
+        (funcall progress 426)
+        (setq shown nil)
+        (funcall stderr (concat "\tat com.semmle.Foo.bar(Foo.java:1)\n"
+                                "Caused by: com.semmle.util.exception.UserError: A tuple in a data extension for the extensible predicate 'sinkModel' has an incorrect number of columns. Expected 1, but was 4.\n"))
+        (should (string-match-p "\\`The query server reported an error while evaluating, so the run may never finish: A tuple in a data extension .* Expected 1, but was 4\\.; .* cancels\\'"
+                                (car shown)))
+        (setq shown nil)
+        (cl-letf (((symbol-function 'float-time) (lambda (&rest _) (+ now 100))))
+          (codeql--query-server-watchdog server))
+        (should (string-match-p "\\`Still evaluating step 426/1000 ((waiting)), for .*; its stderr reported an error, so it may never finish: A tuple in a data extension"
+                                (car shown)))
+        (should-not (string-match-p "short of memory" (car shown)))
+        ;; the next evaluation starts afresh
+        (setq codeql--query-server-jsonrpc-current-connection server)
+        (codeql--query-server-jsonrpc-unregister-request)
+        (funcall progress 1)
+        (setq shown nil)
+        (cl-letf (((symbol-function 'float-time) (lambda (&rest _) (+ now 300))))
+          (codeql--query-server-watchdog server))
+        (should (string-match-p "nothing in its stderr says it is short of memory" (car shown)))))))
+
 (ert-deftest codeql-test-query-server-stderr-is-bounded ()
   "The stderr buffer of a query server keeps its newest lines only."
   (let ((shown nil)
