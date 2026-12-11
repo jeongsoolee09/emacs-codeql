@@ -8491,8 +8491,14 @@ the query while it runs."
                        (message "Where the %s of %s %s, as paths; %s draws all of them as one graph"
                                 label (car flow)
                                 (if backward "starts" "stops")
-                                (substitute-command-keys
-                                 "\\[universal-argument] \\[codeql-results-path-graph]")))))))
+                                ;; the keys of the user's buffers, not of the
+                                ;; process buffer this runs in (with evil,
+                                ;; C-u scrolls there)
+                                (with-current-buffer
+                                    (let ((buffer (plist-get outcome :buffer)))
+                                      (if (buffer-live-p buffer) buffer (current-buffer)))
+                                  (substitute-command-keys
+                                   "\\[universal-argument] \\[codeql-results-path-graph]"))))))))
             (codeql--query-server-run-query-from-path
              generated nil nil src-filename src-buffer provenance)))))))
 

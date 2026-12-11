@@ -4350,6 +4350,18 @@ predicate afterSelect() { any() }
             (funcall (plist-get run :handler) '(:status results))
             (should-not (file-exists-p generated))
             (should (string-match-p "Where the flow to routes.js:2:13 of Flow starts, as paths" (car messages)))
+            ;; the keys are those of the query buffer, not of the
+            ;; process buffer the handler runs in
+            (with-current-buffer src-buffer
+              (codeql-explore-flow '(4)))
+            (with-current-buffer query-buffer
+              (use-local-map (let ((map (make-sparse-keymap)))
+                               (define-key map (kbd "C-u") #'ignore)
+                               (define-key map (kbd "C-c u") #'universal-argument)
+                               map)))
+            (with-temp-buffer
+              (funcall (plist-get run :handler) (list :status 'results :buffer query-buffer)))
+            (should (string-match-p "as paths; C-c u M-x codeql-results-path-graph draws" (car messages)))
             ;; outside of a source archive
             (with-temp-buffer
               (should-error (codeql-explore-flow) :type 'user-error))))
