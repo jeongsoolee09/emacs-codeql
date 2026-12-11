@@ -1427,7 +1427,7 @@ then reported by `codeql--query-server-watchdog'."
          (cond
           ((plist-get info :error)
            (substitute-command-keys
-            (format "; its stderr reported an error, so it may never finish: %s; \\[codeql-query-server-cancel-query] cancels"
+            (format "; its stderr reported an error, so it may never finish: %s; a cancel may leave the server stuck, \\[codeql-query-server-restart] restarts it"
                     (plist-get info :error))))
           ((> evictions 0)
              (format "; the evaluator evicted to disk %d time%s in the last minute, short of memory%s: set `codeql-query-server-ram' higher and restart the server, or narrow the query"
@@ -1479,7 +1479,7 @@ over."
           (let ((error (string-trim (match-string 1) nil "[ \t.]+")))
             (codeql--query-server-info-put server :error error)
             (message "%s" (substitute-command-keys
-                           (format "The query server reported an error while evaluating, so the run may never finish: %s; \\[codeql-query-server-cancel-query] cancels"
+                           (format "The query server reported an error while evaluating, so the run may never finish: %s; a cancel may leave the server stuck, \\[codeql-query-server-restart] restarts it"
                                    error))))))))
   (when (and codeql-query-server-stderr-max-size
              (> (buffer-size) codeql-query-server-stderr-max-size)
@@ -9112,7 +9112,13 @@ DEFERRED-SPEC is the key of its deferred action."
                                         codeql--query-server-jsonrpc-current-id
                                         (list codeql--query-server-jsonrpc-current-deferred
                                               (current-buffer)))
-        (message "Query canceled."))
+        (if-let ((error (plist-get (gethash codeql--query-server
+                                            codeql--query-servers)
+                                   :error)))
+            (message "%s" (substitute-command-keys
+                           (format "Query canceled, but the query server may stay stuck on the error it reported (%s): \\[codeql-query-server-restart] restarts it"
+                                   error)))
+          (message "Query canceled.")))
     (message "No active query running.")))
 
 (cl-defun codeql--jsonrpc-async-request (connection

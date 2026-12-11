@@ -4227,7 +4227,8 @@ Messages are pushed onto SHOWN; the RAM options are those of
         (should-not (funcall watchdog))))))
 
 (ert-deftest codeql-test-query-server-error-while-evaluating-says-so ()
-  "An error in the stderr of an evaluation is said at once, and when it stalls."
+  "An error in the stderr of an evaluation is said at once, and when it stalls.
+A cancel doesn't free the server from it, so the messages say to restart it."
   (let ((shown nil)
         (codeql-query-server-stall-seconds 30)
         (now (float-time)))
@@ -4247,7 +4248,7 @@ Messages are pushed onto SHOWN; the RAM options are those of
         (setq shown nil)
         (funcall stderr (concat "\tat com.semmle.Foo.bar(Foo.java:1)\n"
                                 "Caused by: com.semmle.util.exception.UserError: A tuple in a data extension for the extensible predicate 'sinkModel' has an incorrect number of columns. Expected 1, but was 4.\n"))
-        (should (string-match-p "\\`The query server reported an error while evaluating, so the run may never finish: A tuple in a data extension .* Expected 1, but was 4; .* cancels\\'"
+        (should (string-match-p "\\`The query server reported an error while evaluating, so the run may never finish: A tuple in a data extension .* Expected 1, but was 4; a cancel may leave the server stuck, .* restarts it\\'"
                                 (car shown)))
         (setq shown nil)
         (cl-letf (((symbol-function 'float-time) (lambda (&rest _) (+ now 100))))
@@ -4255,6 +4256,17 @@ Messages are pushed onto SHOWN; the RAM options are those of
         (should (string-match-p "\\`Still evaluating step 426/1000 (waiting), for .*; its stderr reported an error, so it may never finish: A tuple in a data extension"
                                 (car shown)))
         (should-not (string-match-p "short of memory" (car shown)))
+        (should (string-match-p "restarts it\\'" (car shown)))
+        ;; a cancel doesn't free the server from such an error
+        (setq shown nil)
+        (let ((codeql--query-server-jsonrpc-current-id 7)
+              (codeql--query-server-jsonrpc-current-deferred #'ignore)
+              (codeql--query-server-jsonrpc-current-connection server))
+          (cl-letf (((symbol-function 'jsonrpc-notify) #'ignore)
+                    ((symbol-function 'codeql--jsonrpc-forget-request) #'ignore))
+            (codeql-query-server-cancel-query)))
+        (should (string-match-p "\\`Query canceled, but the query server may stay stuck on the error it reported (A tuple in a data extension .*): .* restarts it\\'"
+                                (car shown)))
         ;; the next evaluation starts afresh
         (setq codeql--query-server-jsonrpc-current-connection server)
         (codeql--query-server-jsonrpc-unregister-request)
