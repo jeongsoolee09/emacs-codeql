@@ -4247,12 +4247,12 @@ Messages are pushed onto SHOWN; the RAM options are those of
         (setq shown nil)
         (funcall stderr (concat "\tat com.semmle.Foo.bar(Foo.java:1)\n"
                                 "Caused by: com.semmle.util.exception.UserError: A tuple in a data extension for the extensible predicate 'sinkModel' has an incorrect number of columns. Expected 1, but was 4.\n"))
-        (should (string-match-p "\\`The query server reported an error while evaluating, so the run may never finish: A tuple in a data extension .* Expected 1, but was 4\\.; .* cancels\\'"
+        (should (string-match-p "\\`The query server reported an error while evaluating, so the run may never finish: A tuple in a data extension .* Expected 1, but was 4; .* cancels\\'"
                                 (car shown)))
         (setq shown nil)
         (cl-letf (((symbol-function 'float-time) (lambda (&rest _) (+ now 100))))
           (codeql--query-server-watchdog server))
-        (should (string-match-p "\\`Still evaluating step 426/1000 ((waiting)), for .*; its stderr reported an error, so it may never finish: A tuple in a data extension"
+        (should (string-match-p "\\`Still evaluating step 426/1000 (waiting), for .*; its stderr reported an error, so it may never finish: A tuple in a data extension"
                                 (car shown)))
         (should-not (string-match-p "short of memory" (car shown)))
         ;; the next evaluation starts afresh

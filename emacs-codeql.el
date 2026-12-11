@@ -1420,7 +1420,9 @@ then reported by `codeql--query-server-watchdog'."
                   (evictions (codeql--query-server-recent-evictions info now)))
         (concat
          (format "Still evaluating step %s/%s%s, for %s" step max-step
-                 (if what (format " (%s)" what) "")
+                 (cond ((null what) "")
+                       ((string-match-p "\\`(.*)\\'" what) (format " %s" what))
+                       (t (format " (%s)" what)))
                  (codeql--duration since))
          (cond
           ((plist-get info :error)
@@ -1474,7 +1476,7 @@ over."
         (when (and (plist-get info :progress)
                    (not (plist-get info :error))
                    (re-search-forward "UserError: \\(.+\\)$" end t))
-          (let ((error (string-trim (match-string 1))))
+          (let ((error (string-trim (match-string 1) nil "[ \t.]+")))
             (codeql--query-server-info-put server :error error)
             (message "%s" (substitute-command-keys
                            (format "The query server reported an error while evaluating, so the run may never finish: %s; \\[codeql-query-server-cancel-query] cancels"
