@@ -12026,7 +12026,7 @@ packs published from it record that CLI version as their `cliVersion'."
             (list (expand-file-name "qlpack.yml" root)
                   (expand-file-name "codeql-pack.yml" root))))
 
-(defun codeql--pack-root ()
+(defun codeql--pack-command-root ()
   "Return the root directory of the QL pack of the current buffer.
 Signal a `user-error' saying why when there is none."
   (let ((dir (if buffer-file-name
@@ -12036,7 +12036,7 @@ Signal a `user-error' saying why when there is none."
         (user-error "%s is in no QL pack: no qlpack.yml or codeql-pack.yml above it"
                     (abbreviate-file-name (or buffer-file-name dir))))))
 
-(defun codeql--pack-name (root)
+(defun codeql--pack-command-name (root)
   "Return the name of the pack in ROOT, or its directory name."
   (or (when-let ((manifest (codeql--pack-manifest root)))
         (with-temp-buffer
@@ -12351,8 +12351,8 @@ BEFORE is the snapshot of the dependencies to compare with, if not now."
 NOTES are lines telling what was done before, ROOT the pack directory
 if not that of the current buffer, BEFORE the snapshot of its
 dependencies before that.  Return the report buffer."
-  (let* ((root (or root (codeql--pack-root)))
-         (name (codeql--pack-name root))
+  (let* ((root (or root (codeql--pack-command-root)))
+         (name (codeql--pack-command-name root))
          (command (append (codeql--pack-cli) (list "pack") args))
          (dir default-directory)
          (buffer (get-buffer-create (format "*codeql-pack: %s*" name))))
@@ -12391,7 +12391,7 @@ dependencies before that.  Return the report buffer."
 
 (defun codeql--pack-local-root ()
   "Return the pack root of the current buffer, as the CLI names it."
-  (file-local-name (codeql--pack-root)))
+  (file-local-name (codeql--pack-command-root)))
 
 (defun codeql-pack-install ()
   "Install the dependencies of the pack of the current buffer.
@@ -12438,8 +12438,8 @@ They go to the package cache."
   "Publish the pack of the current buffer to its registry, after asking.
 With prefix DRY-RUN, only print what would be published."
   (interactive "P")
-  (let* ((root (codeql--pack-root))
-         (name (codeql--pack-name root)))
+  (let* ((root (codeql--pack-command-root))
+         (name (codeql--pack-command-name root)))
     (when (or dry-run
               (not (called-interactively-p 'any))
               (yes-or-no-p (format "Publish %s to the registry? " name)))
@@ -12479,7 +12479,7 @@ Interactively, VERSION defaults to the version of the CLI in use."
      (list (read-string (format-prompt "Align the dependencies to CLI version" current)
                         nil nil current))))
   (let* ((version (string-remove-prefix "v" (string-trim (or version ""))))
-         (root (codeql--pack-root))
+         (root (codeql--pack-command-root))
          (manifest (codeql--pack-manifest root))
          (dependencies (seq-filter (lambda (d) (string-prefix-p "codeql/" (car d)))
                                    (codeql--pack-dependencies root)))
@@ -12490,7 +12490,7 @@ Interactively, VERSION defaults to the version of the CLI in use."
       (user-error "Not a CLI version: %S; give one such as 2.27.4" version))
     (unless dependencies
       (user-error "%s has no codeql/ dependencies to align, in %s"
-                  (codeql--pack-name root) (abbreviate-file-name manifest)))
+                  (codeql--pack-command-name root) (abbreviate-file-name manifest)))
     (message "Looking up the packs of CLI %s..." version)
     (dolist (dependency dependencies)
       (if-let ((released (codeql--pack-released-version (car dependency) version)))
@@ -12526,11 +12526,11 @@ Interactively, VERSION defaults to the version of the CLI in use."
   "The `codeql pack' commands for the pack of the current buffer."
   [:description
    (lambda ()
-     (let* ((root (codeql--pack-root))
+     (let* ((root (codeql--pack-command-root))
             (locked (codeql--pack-locked root)))
        (string-join
         (cons (format "%s in %s, CLI %s"
-                      (propertize (codeql--pack-name root) 'face 'bold)
+                      (propertize (codeql--pack-command-name root) 'face 'bold)
                       (abbreviate-file-name root)
                       (or (codeql--pack-cli-version) "unknown"))
               (or (mapcar (lambda (d)
@@ -12552,7 +12552,7 @@ Interactively, VERSION defaults to the version of the CLI in use."
     ("d" "download" codeql-pack-download)
     ("p" "publish" codeql-pack-publish)]]
   (interactive)
-  (codeql--pack-root)
+  (codeql--pack-command-root)
   (transient-setup 'codeql-pack))
 
 ;;; Query x-ray

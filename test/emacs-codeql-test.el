@@ -4179,7 +4179,7 @@ As strings of their rows, texts and faces."
     (should (equal (codeql--pack-locked root)
                    '(("codeql/dataflow" . "2.1.19") ("codeql/javascript-all" . "3.0.2")
                      ("codeql/yaml" . "1.0.63"))))
-    (should (equal (codeql--pack-name root) "my/queries"))
+    (should (equal (codeql--pack-command-name root) "my/queries"))
     (should (equal (codeql--pack-source-paths "codeql/rust-all") '("rust/ql/lib")))
     (should (equal (codeql--pack-source-paths "codeql/python-queries") '("python/ql/src")))
     (should (equal (codeql--pack-source-paths "codeql/suite-helpers")
