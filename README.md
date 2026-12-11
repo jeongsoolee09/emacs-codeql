@@ -588,6 +588,8 @@ When a path-problem query finds no path, the question is where the flow stops. `
 - `stops here, at the exploration limit of N calls`: `codeql-partial-flow-limit` (3) calls away from point, so it may go on;
 - `reaches a sink of Config here.`: the flow gets to a sink, so look at the source side instead.
 
+When nothing flows from point at all, the echo area says so instead (`No flow from server.js:17:28: ...`): there is no data flow node there, or only one without any step, like the name of a property in `req.query.name`; put point on an enclosing expression, or select it.
+
 With `C-u`, the flow is followed backwards to point instead: where it starts, and the sources of the configuration it comes from. With an active region, the outermost data flow nodes in the region are explored instead of the innermost one at point. When the query has several flow modules, you choose one; the flow modules of the libraries the query imports, like `CommandInjectionFlow`, count too.
 
 The query that runs is generated from the query buffer, saved or not: its code without its select clause, then a configuration whose sources (or sinks) are the nodes at point and whose other predicates are those of the explored configuration, and the `FlowExplorationFwd`/`FlowExplorationRev` modules of the data flow library. It is shown in the Query Source section of the results, and written next to the query (as `.codeql-explore-NAME.ql`) only while it runs, or kept there when it fails so you can look at it. `C-u M-x codeql-results-path-graph` in the results draws everywhere the explored flow goes as one graph.

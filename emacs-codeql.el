@@ -8393,6 +8393,17 @@ Ask which one when there are several, offering the last one first."
                                   names nil t nil nil default)))
       (assoc name candidates)))))
 
+(defun codeql--explore-flow-rows (outcome)
+  "Return how many paths the exploration run of OUTCOME found, or nil.
+Its BQRS file holds the result sets of the path graph even when it
+found none."
+  (when-let ((bqrs-path (plist-get outcome :bqrs-path))
+             (buffer (plist-get outcome :buffer)))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (when-let ((info (ignore-errors (codeql--bqrs-info bqrs-path))))
+          (alist-get 'rows (codeql--raw-results-select-result-set info)))))))
+
 (defun codeql-explore-flow (&optional backward)
   "Explore where data flows from point, in a database source archive file.
 
@@ -8471,8 +8482,9 @@ the query while it runs."
                        (message "%s (the exploration query is kept in %s)"
                                 (plist-get outcome :message) generated)
                      (ignore-errors (delete-file generated))
-                     (if (eq (plist-get outcome :status) 'empty)
-                         (message "No %s: no data flow node of %s at %s:%s:%s; put point on an expression"
+                     (if (or (eq (plist-get outcome :status) 'empty)
+                             (eql (codeql--explore-flow-rows outcome) 0))
+                         (message "No %s: %s has no data flow node at %s:%s:%s, or only one without any step, like the name of a property; put point on an enclosing expression, or select it"
                                   label (car flow) (file-name-nondirectory (plist-get target :path))
                                   (plist-get target :line) (plist-get target :column))
                        (codeql--query-run-show outcome)

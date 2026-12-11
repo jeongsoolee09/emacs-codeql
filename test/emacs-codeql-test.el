@@ -4320,7 +4320,23 @@ predicate afterSelect() { any() }
             ;; no node at point
             (funcall (plist-get run :handler) '(:status empty))
             (should-not (file-exists-p generated))
-            (should (string-match-p "No flow from routes.js:2:13: no data flow node of Flow"
+            (should (string-match-p "No flow from routes.js:2:13: Flow has no data flow node at routes.js:2:13, or only one without any step"
+                                    (car messages)))
+            ;; nothing flows from the node at point: its run has the
+            ;; result sets of the path graph, without paths
+            (with-current-buffer src-buffer
+              (codeql-explore-flow))
+            (setq messages nil)
+            (cl-letf (((symbol-function 'codeql--bqrs-info)
+                       (lambda (_)
+                         '((result-sets . [((name . "edges") (rows . 0))
+                                           ((name . "#select") (rows . 0))]))))
+                      ((symbol-function 'codeql--query-run-show)
+                       (lambda (_) (error "Nothing to show"))))
+              (funcall (plist-get run :handler)
+                       (list :status 'results :bqrs-path "/tmp/x.bqrs" :buffer query-buffer)))
+            (should (equal (length messages) 1))
+            (should (string-match-p "\\`No flow from routes.js:2:13: .* put point on an enclosing expression, or select it\\'"
                                     (car messages)))
             ;; failures keep the query to look at
             (with-current-buffer src-buffer
