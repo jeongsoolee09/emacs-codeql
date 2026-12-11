@@ -1649,7 +1649,7 @@ next command."
               ;; drain the error message, the server exits before it's read
               (while (and stderr-proc (process-live-p stderr-proc)
                           (accept-process-output stderr-proc 0.1 nil t)))
-              (message "CLI server command failed: %s"
+              (codeql--cli-failed
                        (with-current-buffer stderr (string-trim (buffer-string)))))
             nil))
       (process-put proc 'codeql-busy nil)
@@ -1657,6 +1657,14 @@ next command."
       (unless done
         (codeql--cli-server-kill proc)
         (remhash (codeql--cli-server-key) codeql--cli-servers)))))
+
+(defvar codeql--cli-last-error nil
+  "What the last CLI command that failed said, or nil.")
+
+(defun codeql--cli-failed (error)
+  "Note and say the ERROR a CLI command failed with."
+  (setq codeql--cli-last-error error)
+  (message "CLI server command failed: %s" error))
 
 (defun codeql--cli-command-to-string (args &optional verbose)
   "Run the buffer-local CodeQL CLI with ARGS and return stdout, or nil on failure.
@@ -1720,7 +1728,7 @@ their own."
                                    (buffer-substring-no-properties
                                     (point-min) (1- (point-max)))))))
                 (unless output
-                  (message "CLI server command failed: %s"
+                  (codeql--cli-failed
                            (if (buffer-live-p stderr)
                                (with-current-buffer stderr (string-trim (buffer-string)))
                              "")))
@@ -1733,7 +1741,7 @@ their own."
          proc (concat (encode-coding-string (json-serialize (vconcat args)) 'utf-8)
                       "\0"))
       (error
-       (message "CLI server command failed: %s" (error-message-string err))
+       (codeql--cli-failed (error-message-string err))
        (codeql--cli-server-kill proc)
        (remhash key codeql--cli-servers)
        (funcall finish nil)))))
@@ -1817,6 +1825,7 @@ context variables."
   ;; only resolve once for current query buffer
   (unless (and codeql--library-path codeql--dbscheme)
     (message "Resolving query paths.")
+    (setq codeql--cli-last-error nil)
     (let ((json (codeql--cli-command-to-string
                  (list "resolve" "library-path" "-v" "--log-to-stderr" "--format=json"
                        (format "--additional-packs=%s" (codeql--search-path))
@@ -9445,7 +9454,12 @@ captured now, before the run is requested, as is the handler of the
 outcome, see `codeql--query-result-handler'."
   (cl-assert (eq major-mode 'ql-tree-sitter-mode) t)
   (cl-assert codeql--active-database t)
-  (cl-assert (codeql--resolve-query-paths query-path) t)
+  (unless (codeql--resolve-query-paths query-path)
+    (user-error "Could not resolve the libraries of %s, so it cannot run%s"
+                (file-name-nondirectory query-path)
+                (if codeql--cli-last-error
+                    (format ": %s" codeql--cli-last-error)
+                  ", see codeql-doctor")))
   (let* ((qlo-path
           (let ((temporary-file-directory (codeql--tramp-wrap codeql-tmp-dir)))
             (make-temp-file "qlo" nil ".qlo")))

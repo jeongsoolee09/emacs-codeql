@@ -4122,3 +4122,31 @@ As strings of their rows, texts and faces."
 
 (provide 'emacs-codeql-test)
 ;;; emacs-codeql-test.el ends here
+
+(ert-deftest codeql-test-run-says-why-libraries-dont-resolve ()
+  "A run whose libraries can't be resolved says what the CLI said."
+  (with-temp-buffer
+    (setq major-mode 'ql-tree-sitter-mode)
+    (setq-local codeql--active-database "/tmp/db")
+    (setq-local codeql--cli-buffer-local '("codeql"))
+    (setq-local codeql--library-path nil)
+    (setq-local codeql--dbscheme nil)
+    (setq codeql--cli-last-error "an earlier one")
+    (cl-letf (((symbol-function 'codeql--await-search-paths) #'ignore)
+              ((symbol-function 'message) #'ignore)
+              ((symbol-function 'codeql--cli-command-to-string)
+               (lambda (&rest _)
+                 (codeql--cli-failed "ERROR: Workspace contains multiple packs with the name 'tour/queries'.")
+                 nil)))
+      (let ((err (should-error (codeql--query-server-run-query-from-path "/tmp/pack/Models.ql" nil)
+                               :type 'user-error)))
+        (should (equal (cadr err)
+                       "Could not resolve the libraries of Models.ql, so it cannot run: ERROR: Workspace contains multiple packs with the name 'tour/queries'."))))
+    ;; a failure that said nothing
+    (setq codeql--cli-last-error "an earlier one")
+    (cl-letf (((symbol-function 'codeql--await-search-paths) #'ignore)
+              ((symbol-function 'message) #'ignore)
+              ((symbol-function 'codeql--cli-command-to-string) #'ignore))
+      (let ((err (should-error (codeql--query-server-run-query-from-path "/tmp/pack/Models.ql" nil)
+                               :type 'user-error)))
+        (should (string-suffix-p "so it cannot run, see codeql-doctor" (cadr err)))))))
