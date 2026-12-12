@@ -36,13 +36,13 @@ Rerun `setup.sh` after a reboot, or to pick up harness changes committed from an
 
 ```sh
 cd /tmp/cfg-pg/demo
-./all.sh N                 # round xray xcost xprof tsort explore, then ./scan.sh N
+./all.sh N                 # round xray xcost xprof tsort explore feats, then ./scan.sh N
 SCRIPTS="xray xprof" ./all.sh N   # a subset
 ./scan.sh N                # findings, minus the known noise
 ./diff.sh M N [script]     # normalized diff of round M's logs against round N's
 ```
 
-- A full round takes about 10 minutes. Run it as a sync bash with `initial_wait` 600.
+- A full round takes about 15 minutes. Run it detached (bash `mode=async`, `detach: true`) and poll the logs.
 - GUI Emacs windows open and close; warn the user if they're at the machine.
 - Each script kills the previous `ecql-cfg` Emacs, runs `rebuild.sh` (fresh compile, fresh `state/`), starts a new Emacs and waits for its server.
 
@@ -56,6 +56,7 @@ What the scripts cover:
 | `xprof.sh` (`xprof.el`) | Warm run and cold `P` run, `]h`/`[h` hot steps, `B` baseline pin and "was N", edit then `P`, hotspots `b`, clear-cache. |
 | `tsort.sh` | The sort spec prompt (`col desc`, completion, bad column, `C-u` directions, original order), filter and project on a sorted buffer, reset. |
 | `explore.sh` (`explore.el`) | Edge cases: x-ray before any server or database, hot walk, folds plus `]h`, a deleted baseline log, quitting the x-ray then `P`. |
+| `feats.sh` (`feats.el`) | Run errors (the run-error buffer), rerun results superseding earlier ones, a held 60k-row sort and `C-c C-y`, exploring flow from point and the region, all paths as one graph, the local flow graph, QL tests (run, accept, rerun), `codeql-pack-install`, unresolved libraries (two packs of one name), a server stuck on an evaluation error (cancel, restart). It creates its fixtures (`pack/{Models,Clash,Fresh}.ql`, `codeql-workspace.yml`, `tests/`, `dup/`) and removes them at the end. |
 
 `table.sh` is a standalone helper that runs `Table.ql` (60k rows), for poking at table ops by hand.
 
@@ -66,7 +67,7 @@ What the scripts cover:
 - `Emacs not responding`
 - `PROMPTS`: a prompt with no queued input. `demo.el` traps `completing-read`, `y-or-n-p` and the like, so an unexpected prompt shows up here instead of hanging.
 - `ERROR`
-- non-nil `errors: (...)`: `*Messages*` lines since the last step that look like errors.
+- non-nil `errors: (...)`. A stage that shows an error on purpose logs `expected: (...)` instead (`errs expected` in `feats.sh`); read those too.: `*Messages*` lines since the last step that look like errors.
 
 It then drops the **known noise**:
 - `Unknown message`: emacsclient transport noise from large `--eval` results.

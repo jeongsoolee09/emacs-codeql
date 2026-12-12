@@ -40,7 +40,9 @@ cp "$SKILL"/playground/pack/* "$TOUR"/pack/
 cp "$SKILL"/playground/pack/*.ql "$TOUR"/pristine/
 
 echo "== database"
-if [ ! -f "$TOUR/db/codeql-database.yml" ] || [ "$TOUR/src" -nt "$TOUR/db/codeql-database.yml" ]; then
+# macOS purges old files under /tmp one by one, which can leave a database without its dbscheme
+if [ ! -f "$TOUR/db/codeql-database.yml" ] || [ "$TOUR/src" -nt "$TOUR/db/codeql-database.yml" ] ||
+   ! ls "$TOUR"/db/db-javascript/*.dbscheme >/dev/null 2>&1; then
   (cd "$TOUR" && codeql database create db --language=javascript --source-root=src --overwrite -q >/dev/null)
 fi
 grep -q "finalised: true" "$TOUR/db/codeql-database.yml" && echo "db ok"

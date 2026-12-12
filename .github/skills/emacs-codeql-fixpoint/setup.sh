@@ -68,8 +68,10 @@ mkshims $P/bin "$EMACS_BIN"
 echo "fork: $FORK"; echo "emacs: $EMACS_BIN"
 
 (cd $P/pack && codeql pack install >/dev/null 2>&1) && echo "pack ok"
-if [ ! -f $P/db/codeql-database.yml ] || [ $P/src/flow.js -nt $P/db/codeql-database.yml ]; then
+# macOS purges old files under /tmp one by one, which can leave a database without its dbscheme
+if [ ! -f $P/db/codeql-database.yml ] || [ $P/src/flow.js -nt $P/db/codeql-database.yml ] ||
+   ! ls $P/db/db-javascript/*.dbscheme >/dev/null 2>&1; then
   (cd $P && codeql database create db --language=javascript --source-root=src --overwrite -q >/dev/null 2>&1)
 fi
-grep -q "finalised: true" $P/db/codeql-database.yml && echo "db ok"
+grep -q "finalised: true" $P/db/codeql-database.yml && ls $P/db/db-javascript/*.dbscheme >/dev/null 2>&1 && echo "db ok"
 echo "ready: cd $P/demo && ./all.sh 1"

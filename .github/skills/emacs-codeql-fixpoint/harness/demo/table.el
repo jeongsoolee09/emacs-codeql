@@ -35,6 +35,7 @@
     (save-excursion (goto-char (point-min))
       (and (re-search-forward "^#\\+RESULT_SET" nil t)
            (buffer-substring-no-properties (line-beginning-position) (point-max))))))
+(defvar tbl-proceed t "Whether `tbl-do' goes ahead with an operation held for C-c C-y.")
 (defun tbl-do (keys &rest input)
   "Type KEYS in the results buffer, answering its prompts with the INPUT strings.
 A prompt left waiting for more than 20s is aborted."
@@ -44,7 +45,12 @@ A prompt left waiting for more than 20s is aborted."
           (catch 'tbl-timeout
             (setq unread-command-events
                   (apply #'append (mapcar (lambda (s) (append (listify-key-sequence s) '(return))) input)))
-            (demo-key keys))
+            (let ((r (demo-key keys)))
+              ;; an operation on many rows is held for C-c C-y
+              (if (and tbl-proceed (eq (nth 2 r) 'error)
+                       (string-match-p "C-c C-y goes ahead" (nth 3 r)))
+                  (list r (demo-key "C-c C-y"))
+                r)))
         (cancel-timer timer)
         (setq unread-command-events nil)))))
 (defun tbl-u (keys &rest input)
@@ -55,12 +61,12 @@ A prompt left waiting for more than 20s is aborted."
   (setq codeql-max-raw-results 20 tbl-query "Table.ql")
   (tbl-run "Table.ql"))
 (defun demo-31 ()
-  "Decline the large-sort warning, then sort by kind, len."
-  (list (tbl-do "C-c C-s" "kind,len" "n") (plist-get (tbl-state) :sort)
-        (tbl-do "C-c C-s" "kind,len" "y") (tbl-state) (tbl-table)))
+  "Sort by kind, len: held as the rows are many, then C-c C-y goes ahead."
+  (list (let ((tbl-proceed nil)) (tbl-do "C-c C-s" "kind,len")) (plist-get (tbl-state) :sort)
+        (tbl-do "C-c C-y") (tbl-state) (tbl-table)))
 (defun demo-32 ()
   "Filter on a string column, refine on a number, page."
-  (list (tbl-do "C-c C-w" "kind" "=" "CallExpr" "y")
+  (list (tbl-do "C-c C-w" "kind" "=" "CallExpr")
         (tbl-do "C-c C-w" "len" ">" "11")
         (tbl-state) (tbl-table) (tbl-footer)))
 (defun demo-33 ()
@@ -83,8 +89,8 @@ A prompt left waiting for more than 20s is aborted."
         (progn (with-current-buffer (tbl-buf) (codeql-results-toggle-raw-style)) (tbl-state))))
 (defun demo-35 ()
   "Descending sort with C-u while filtered, string < compare, empty value, reset."
-  (list (tbl-u "C-c C-s" "line" "desc" "y") (tbl-state) (tbl-table)
-        (tbl-do "C-c C-w" "kind" "<" "Call" "y") (plist-get (tbl-state) :rows)
+  (list (tbl-u "C-c C-s" "line" "desc") (tbl-state) (tbl-table)
+        (tbl-do "C-c C-w" "kind" "<" "Call") (plist-get (tbl-state) :rows)
         (tbl-do "C-c C-w" "kind" "=" "")
         (tbl-do "C-c C-k") (tbl-state) (tbl-footer)))
 (defun demo-36 ()
