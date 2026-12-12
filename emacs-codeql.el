@@ -1401,6 +1401,9 @@ then reported by `codeql--query-server-watchdog'."
   (when-let ((timer (gethash server codeql--query-server-watchdogs)))
     (cancel-timer timer)
     (remhash server codeql--query-server-watchdogs))
+  (when-let ((timer (plist-get (gethash server codeql--query-servers) :error-timer)))
+    (cancel-timer timer)
+    (codeql--query-server-info-put server :error-timer nil))
   (codeql--query-server-info-put server :progress nil))
 
 (defun codeql--query-server-recent-evictions (info &optional now)
@@ -1450,11 +1453,28 @@ then reported by `codeql--query-server-watchdog'."
 (defvar-local codeql--query-server-stderr-trim-timer nil
   "The timer that trims this query server stderr buffer, when one is due.")
 
+(defvar codeql--query-server-error-delay 3
+  "Seconds after an error in the stderr of a query server before saying it.
+Only when the run is still going then, see
+`codeql--query-server-say-error'.")
+
+(defun codeql--query-server-say-error (server error)
+  "Say the ERROR query SERVER logged, if its evaluation is still going.
+A run that failed has said why itself; one still going may never finish."
+  (when-let ((info (gethash server codeql--query-servers)))
+    (codeql--query-server-info-put server :error-timer nil)
+    (when (and (plist-get info :progress)
+               (equal (plist-get info :error) error))
+      (message "%s" (substitute-command-keys
+                     (format "The query server reported an error while evaluating, so the run may never finish: %s; a cancel may leave the server stuck, \\[codeql-query-server-restart] restarts it"
+                             error))))))
+
 (defun codeql--query-server-stderr-changed (server beg end)
   "Note the evictions to disk that query SERVER logged between BEG and END.
 An error it logged there while evaluating, like a data extension that
 doesn't fit its extensible predicate, may keep the evaluation from ever
-finishing: say it now, and in the stall message, see
+finishing: say it unless the run ends within
+`codeql--query-server-error-delay', and in the stall message, see
 `codeql--query-server-stall-message'.  Then have the stderr buffer
 trimmed to `codeql-query-server-stderr-max-size', once the change is
 over."
@@ -1478,9 +1498,11 @@ over."
                    (re-search-forward "UserError: \\(.+\\)$" end t))
           (let ((error (string-trim (match-string 1) nil "[ \t.]+")))
             (codeql--query-server-info-put server :error error)
-            (message "%s" (substitute-command-keys
-                           (format "The query server reported an error while evaluating, so the run may never finish: %s; a cancel may leave the server stuck, \\[codeql-query-server-restart] restarts it"
-                                   error))))))))
+            ;; most such errors end the run at once, which then says them
+            (codeql--query-server-info-put
+             server :error-timer
+             (run-at-time codeql--query-server-error-delay nil
+                          #'codeql--query-server-say-error server error)))))))
   (when (and codeql-query-server-stderr-max-size
              (> (buffer-size) codeql-query-server-stderr-max-size)
              (not codeql--query-server-stderr-trim-timer))

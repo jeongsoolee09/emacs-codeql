@@ -4248,6 +4248,12 @@ A cancel doesn't free the server from it, so the messages say to restart it."
         (setq shown nil)
         (funcall stderr (concat "\tat com.semmle.Foo.bar(Foo.java:1)\n"
                                 "Caused by: com.semmle.util.exception.UserError: A tuple in a data extension for the extensible predicate 'sinkModel' has an incorrect number of columns. Expected 1, but was 4.\n"))
+        ;; said once the run goes on past the error
+        (should-not shown)
+        (let ((timer (plist-get (gethash server codeql--query-servers) :error-timer)))
+          (should (timerp timer))
+          (cancel-timer timer)
+          (apply (timer--function timer) (timer--args timer)))
         (should (string-match-p "\\`The query server reported an error while evaluating, so the run may never finish: A tuple in a data extension .* Expected 1, but was 4; a cancel may leave the server stuck, .* restarts it\\'"
                                 (car shown)))
         (setq shown nil)
@@ -4275,6 +4281,27 @@ A cancel doesn't free the server from it, so the messages say to restart it."
         (cl-letf (((symbol-function 'float-time) (lambda (&rest _) (+ now 300))))
           (codeql--query-server-watchdog server))
         (should (string-match-p "nothing in its stderr says it is short of memory" (car shown)))))))
+
+(ert-deftest codeql-test-query-server-error-of-a-failed-run-is-not-said-as-a-stall ()
+  "An error in the stderr of a run that then fails isn't said as one it may never finish.
+The failed run says the error itself."
+  (let ((shown nil))
+    (codeql-test--with-started-server shown
+      (let ((server codeql--query-server))
+        (codeql--query-server-handle-notification
+         server 'ql/progressUpdated (list :step 1 :maxStep 1000 :message "Compiling"))
+        (with-current-buffer (codeql-test--server-stderr)
+          (goto-char (point-max))
+          (let ((inhibit-read-only t))
+            (insert "Caused by: com.semmle.util.exception.UserError: /db does not seem to be a raw QL dataset; it has no dbscheme.\n")))
+        (let ((timer (plist-get (gethash server codeql--query-servers) :error-timer)))
+          (should (timerp timer))
+          ;; the run ends with the error
+          (codeql--query-server-progress-done server)
+          (should-not (memq timer timer-list))
+          (setq shown nil)
+          (apply (timer--function timer) (timer--args timer))
+          (should-not shown))))))
 
 (ert-deftest codeql-test-query-server-stderr-is-bounded ()
   "The stderr buffer of a query server keeps its newest lines only.
