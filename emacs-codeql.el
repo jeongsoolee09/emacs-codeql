@@ -1650,7 +1650,8 @@ next command."
               (while (and stderr-proc (process-live-p stderr-proc)
                           (accept-process-output stderr-proc 0.1 nil t)))
               (codeql--cli-failed
-                       (with-current-buffer stderr (string-trim (buffer-string)))))
+                       (with-current-buffer stderr (string-trim (buffer-string)))
+                       args))
             nil))
       (process-put proc 'codeql-busy nil)
       ;; a command that didn't complete leaves the server in an unknown state
@@ -1661,10 +1662,17 @@ next command."
 (defvar codeql--cli-last-error nil
   "What the last CLI command that failed said, or nil.")
 
-(defun codeql--cli-failed (error)
-  "Note and say the ERROR a CLI command failed with."
+(defun codeql--cli-failed (error &optional args)
+  "Note and say the ERROR the CLI command of ARGS failed with.
+The message names the command, like `codeql resolve library-path'."
   (setq codeql--cli-last-error error)
-  (message "CLI server command failed: %s" error))
+  (let ((command (seq-take-while (lambda (arg) (not (string-prefix-p "-" arg)))
+                                 (seq-take args 2))))
+    (message "%s failed: %s"
+             (if command
+                 (concat "codeql " (string-join command " "))
+               "A CodeQL CLI command")
+             error)))
 
 (defun codeql--cli-command-to-string (args &optional verbose)
   "Run the buffer-local CodeQL CLI with ARGS and return stdout, or nil on failure.
@@ -1731,7 +1739,8 @@ their own."
                   (codeql--cli-failed
                            (if (buffer-live-p stderr)
                                (with-current-buffer stderr (string-trim (buffer-string)))
-                             "")))
+                             "")
+                           args))
                 (codeql--cli-server-kill proc)
                 (when (eq (gethash key codeql--cli-servers) proc)
                   (remhash key codeql--cli-servers))
@@ -1741,7 +1750,7 @@ their own."
          proc (concat (encode-coding-string (json-serialize (vconcat args)) 'utf-8)
                       "\0"))
       (error
-       (codeql--cli-failed (error-message-string err))
+       (codeql--cli-failed (error-message-string err) args)
        (codeql--cli-server-kill proc)
        (remhash key codeql--cli-servers)
        (funcall finish nil)))))
