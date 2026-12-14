@@ -35,7 +35,6 @@ where playSinkModel(call.getCalleeName())
 select call, call.getCalleeName()
 EOF
 sed 's/playSinkModel/sinkModel/g' $R/pack/Models.ql > $R/pack/Clash.ql
-cp $R/pack/Small.ql
 # a test pack, in a workspace with the query pack
 printf 'provide:\n  - "*/qlpack.yml"\n' > $R/codeql-workspace.yml
 mkdir -p $R/tests/Small
