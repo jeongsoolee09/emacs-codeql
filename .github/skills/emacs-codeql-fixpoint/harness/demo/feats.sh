@@ -15,7 +15,7 @@ errs() { # [expected]: the stage shows an error on purpose
 }
 stage() { echo "=== $1"; shift; $E "$@"; }
 cleanup() {
-  rm -rf $R/tests $R/dup $R/codeql-workspace.yml $R/pack/Models.ql $R/pack/Clash.ql $R/pack/Fresh.ql
+  rm -rf $R/tests $R/dup $R/codeql-workspace.yml $R/pack/Models.ql $R/pack/Clash.ql
 }
 timeout 20 emacsclient -s ecql-cfg --eval '(kill-emacs)' >/dev/null 2>&1; sleep 3
 cleanup
@@ -35,7 +35,7 @@ where playSinkModel(call.getCalleeName())
 select call, call.getCalleeName()
 EOF
 sed 's/playSinkModel/sinkModel/g' $R/pack/Models.ql > $R/pack/Clash.ql
-cp $R/pack/Small.ql $R/pack/Fresh.ql
+cp $R/pack/Small.ql
 # a test pack, in a workspace with the query pack
 printf 'provide:\n  - "*/qlpack.yml"\n' > $R/codeql-workspace.yml
 mkdir -p $R/tests/Small
@@ -96,6 +96,8 @@ $E '(ft-pack-shown)'; errs
 mkdir -p $R/dup && cp $R/pack/qlpack.yml $R/dup/qlpack.yml
 stage "unresolved libraries: two packs of one name" '(ft-resolve-error)'; sleep 8; errs expected
 rm -rf $R/dup
+stage "unresolved libraries: the second pack removed" '(ft-resolve-error)'
+wait_for '(ft-said "^Rendering\\|results")' 60; errs
 
 stage "stuck: run Clash.ql" '(ft-stuck)'
 wait_for '(ft-said "reported an error while evaluating")' 90; errs expected

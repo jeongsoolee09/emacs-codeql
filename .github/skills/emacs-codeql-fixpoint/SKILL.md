@@ -56,7 +56,7 @@ What the scripts cover:
 | `xprof.sh` (`xprof.el`) | Warm run and cold `P` run, `]h`/`[h` hot steps, `B` baseline pin and "was N", edit then `P`, hotspots `b`, clear-cache. |
 | `tsort.sh` | The sort spec prompt (`col desc`, completion, bad column, `C-u` directions, original order), filter and project on a sorted buffer, reset. |
 | `explore.sh` (`explore.el`) | Edge cases: x-ray before any server or database, hot walk, folds plus `]h`, a deleted baseline log, quitting the x-ray then `P`. |
-| `feats.sh` (`feats.el`) | Run errors (the run-error buffer), rerun results superseding earlier ones, a held 60k-row sort and `C-c C-y`, exploring flow from point and the region, all paths as one graph, the local flow graph, QL tests (run, accept, rerun), `codeql-pack-install`, unresolved libraries (two packs of one name), a server stuck on an evaluation error (cancel, restart). It creates its fixtures (`pack/{Models,Clash,Fresh}.ql`, `codeql-workspace.yml`, `tests/`, `dup/`) and removes them at the end. |
+| `feats.sh` (`feats.el`) | Run errors (the run-error buffer), rerun results superseding earlier ones, a held 60k-row sort and `C-c C-y`, exploring flow from point and the region, all paths as one graph, the local flow graph, QL tests (run, accept, rerun), `codeql-pack-install`, unresolved libraries (two packs of one name, then one again, in a query resolved before), a server stuck on an evaluation error (cancel, restart). It creates its fixtures (`pack/{Models,Clash}.ql`, `codeql-workspace.yml`, `tests/`, `dup/`) and removes them at the end. |
 
 `table.sh` is a standalone helper that runs `Table.ql` (60k rows), for poking at table ops by hand.
 

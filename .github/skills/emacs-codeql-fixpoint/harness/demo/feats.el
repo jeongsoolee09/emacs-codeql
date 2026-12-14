@@ -186,8 +186,8 @@
           :lines (and b (with-current-buffer b (count-lines (point-min) (point-max)))))))
 
 (defun ft-resolve-error ()
-  "Run Fresh.ql, not resolved yet, with a second pack of its name in the workspace."
-  (ft-open "Fresh.ql")
+  "Run Small.ql, resolved by its earlier runs, with a second pack of its name in the workspace."
+  (ft-open "Small.ql")
   (demo-key "C-c C-q r"))
 
 (defun ft-tests ()
