@@ -1248,6 +1248,8 @@ Provides backwards references into the AST buffer from the source file.")
 (defvar-local codeql--database-source-archive-root nil)
 (defvar-local codeql--library-path nil)
 (defvar-local codeql--dbscheme nil)
+(defvar-local codeql--library-path-query nil
+  "The query file `codeql--library-path' and `codeql--dbscheme' were resolved for.")
 
 ;; this expects to run inside a query buffer-local context
 (defun codeql--reset-database-state ()
@@ -1831,23 +1833,61 @@ This version is used as part of actual query resolution and sets buffer local
 context variables."
   (cl-assert (eq major-mode 'ql-tree-sitter-mode) t)
   (codeql--await-search-paths)
-  ;; only resolve once for current query buffer
-  (unless (and codeql--library-path codeql--dbscheme)
+  ;; Resolve again for every run, for the query file resolved first (a
+  ;; generated query, like a bundled one or an exploration, runs with the
+  ;; libraries of the query buffer): an edit of the pack's qlpack.yml or
+  ;; lock file, or a pack added to the workspace, changes them.
+  (let ((query (cond ((equal query-path buffer-file-name) query-path)
+                     ((and codeql--library-path-query
+                           (file-exists-p codeql--library-path-query))
+                      codeql--library-path-query)
+                     (t query-path)))
+        (before (and codeql--library-path codeql--dbscheme
+                     (cons codeql--library-path codeql--dbscheme))))
     (message "Resolving query paths.")
     (setq codeql--cli-last-error nil)
+    (setq codeql--library-path nil
+          codeql--dbscheme nil)
     (let ((json (codeql--cli-command-to-string
                  (list "resolve" "library-path" "-v" "--log-to-stderr" "--format=json"
                        (format "--additional-packs=%s" (codeql--search-path))
-                       (format "--query=%s" (codeql--tramp-unwrap query-path))))))
+                       (format "--query=%s" (codeql--tramp-unwrap query))))))
       (when json
         (condition-case nil
             (cl-destructuring-bind (&key libraryPath dbscheme &allow-other-keys)
                 (json-parse-string json :object-type 'plist)
               (setq codeql--library-path libraryPath)
-              (setq codeql--dbscheme dbscheme))
-          (error (progn (message "error parsing json: %s" json) nil))))))
+              (setq codeql--dbscheme dbscheme)
+              (setq codeql--library-path-query query))
+          (error (progn (message "error parsing json: %s" json) nil)))))
+    (when (and before codeql--library-path codeql--dbscheme)
+      (when-let ((change (codeql--library-path-change
+                          before (cons codeql--library-path codeql--dbscheme))))
+        (message "The libraries of %s changed since its last run: %s"
+                 (file-name-nondirectory query) change))))
   ;; nil indicates there was an error resolving these
   (and codeql--library-path codeql--dbscheme))
+
+(defun codeql--library-path-entry-name (path)
+  "Return a short name of the library PATH entry, its last two components."
+  (let ((parts (last (split-string (directory-file-name path) "/" t) 2)))
+    (string-join parts "/")))
+
+(defun codeql--library-path-change (before after)
+  "Describe how the libraries AFTER differ from BEFORE, or return nil.
+Both are (LIBRARY-PATH . DBSCHEME), as `codeql--resolve-query-paths'
+resolves them."
+  (let* ((old (append (car before) nil))
+         (new (append (car after) nil))
+         (gone (seq-difference old new))
+         (came (seq-difference new old))
+         (parts (append
+                 (mapcar (lambda (p) (concat "+ " (codeql--library-path-entry-name p))) came)
+                 (mapcar (lambda (p) (concat "- " (codeql--library-path-entry-name p))) gone)
+                 (unless (equal (cdr before) (cdr after))
+                   (list (format "dbscheme %s" (codeql--library-path-entry-name (cdr after))))))))
+    (cond (parts (string-join parts ", "))
+          ((not (equal old new)) "the order of its library path"))))
 
 (defun codeql--resolve-library-paths (query-path)
   "Resolve library paths for QUERY-PATH.

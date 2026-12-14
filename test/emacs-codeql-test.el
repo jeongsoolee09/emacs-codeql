@@ -4123,6 +4123,54 @@ As strings of their rows, texts and faces."
 (provide 'emacs-codeql-test)
 ;;; emacs-codeql-test.el ends here
 
+(ert-deftest codeql-test-libraries-resolve-again-for-every-run ()
+  "Every run resolves the libraries again, and says when they changed.
+An edit of qlpack.yml or the lock file, or another pack in the workspace,
+changes them after the first run."
+  (with-temp-buffer
+    (setq major-mode 'ql-tree-sitter-mode)
+    (setq buffer-file-name "/tmp/pack/Q.ql")
+    (let* ((shown nil)
+           (queries nil)
+           (old '("/c/codeql/javascript-all/3.0.2" "/tmp/pack"))
+           (new '("/c/codeql/javascript-all/3.0.0" "/tmp/pack"))
+           (json (lambda (paths version)
+                   (json-serialize
+                    (list :libraryPath (vconcat paths)
+                          :dbscheme (format "/c/codeql/javascript-all/%s/semmlecode.javascript.dbscheme" version)))))
+           (answer (funcall json old "3.0.2")))
+      (cl-letf (((symbol-function 'codeql--await-search-paths) #'ignore)
+                ((symbol-function 'codeql--search-path) (lambda () "/c"))
+                ((symbol-function 'message)
+                 (lambda (format &rest args) (push (apply #'format-message format args) shown)))
+                ((symbol-function 'codeql--cli-command-to-string)
+                 (lambda (args &rest _)
+                   (push (car (last args)) queries)
+                   answer)))
+        (should (codeql--resolve-query-paths "/tmp/pack/Q.ql"))
+        (should (equal (append codeql--library-path nil) old))
+        ;; a second run resolves again, and nothing changed
+        (setq shown nil)
+        (should (codeql--resolve-query-paths "/tmp/pack/Q.ql"))
+        (should (equal (length queries) 2))
+        (should-not (seq-find (lambda (m) (string-search "changed" m)) shown))
+        ;; the lock file now pins another version
+        (setq answer (funcall json new "3.0.0") shown nil)
+        (should (codeql--resolve-query-paths "/tmp/pack/Q.ql"))
+        (should (equal (append codeql--library-path nil) new))
+        (should (member "The libraries of Q.ql changed since its last run: + javascript-all/3.0.0, - javascript-all/3.0.2, dbscheme 3.0.0/semmlecode.javascript.dbscheme"
+                        shown))
+        ;; a generated query runs with the libraries of the query buffer
+        (cl-letf (((symbol-function 'file-exists-p) (lambda (f) (equal f "/tmp/pack/Q.ql"))))
+          (should (codeql--resolve-query-paths "/tmp/gen/Explore.ql")))
+        (should (equal (car queries) "--query=/tmp/pack/Q.ql"))
+        ;; a failure doesn't leave the earlier libraries for the run
+        (setq answer nil)
+        (should-not (codeql--resolve-query-paths "/tmp/pack/Q.ql"))
+        (should-not codeql--library-path)
+        (should-not codeql--dbscheme)))
+    (setq buffer-file-name nil)))
+
 (ert-deftest codeql-test-run-says-why-libraries-dont-resolve ()
   "A run whose libraries can't be resolved says what the CLI said."
   (with-temp-buffer
